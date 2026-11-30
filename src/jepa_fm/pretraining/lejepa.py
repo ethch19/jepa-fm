@@ -384,6 +384,9 @@ def main(cfg: DictConfig) -> None:
     predictor = build_predictor(cfg, train_loader.dataset.features, device)
     net = torch.compile(net)
     loss_fn = instantiate(cfg.loss).to(device)
+    for term in loss_fn.terms.values():
+        if hasattr(term, "resolve_floor"):
+            term.resolve_floor(train_loader.dataset.features)
     params = [*net.parameters(), *projector.parameters()]
     if predictor is not None:
         params += [*predictor.parameters()]

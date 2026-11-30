@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 
 from jepa_fm.losses.predicted_mse import PredictedMSE
@@ -28,12 +29,15 @@ def delta_rms_quantile(features: torch.Tensor, q: float) -> float:
 
 
 class FlooredPredictedMSE(PredictedMSE):
-    """PredictedMSE above a delta radiomics floor (percentile). No-predictor latent MSE if below it."""
+    """PredictedMSE above a delta radiomics floor; plain (no-predictor) MSE below it.
+
+    The floor is absolute and cohort-wide"""
 
     def __init__(
         self,
         *,
-        min_delta_rms_percentile: float = 0.0,
+        min_delta_rms_percentile: float = 50.0,
+        min_delta_rms: float | None = None,
         similar_as_same_lesion: bool = True,
         **kwargs,
     ):
@@ -51,8 +55,18 @@ class FlooredPredictedMSE(PredictedMSE):
                 f"got {min_delta_rms_percentile}"
             )
         self.min_delta_rms_percentile = min_delta_rms_percentile
+        self.min_delta_rms = min_delta_rms
         self.similar_as_same_lesion = bool(similar_as_same_lesion)
         self.branches: dict[str, torch.Tensor] = {}
+
+    def resolve_floor(self, features: torch.Tensor | np.ndarray) -> float:
+        """min_delta_rms` calculated from cohort percentile of ||r_i - r_j|| / sqrt(F)"""
+        if features is None:
+            raise ValueError("resolve_floor needs the cohort radiomics features")
+        self.min_delta_rms = delta_rms_quantile(
+            torch.as_tensor(features), self.min_delta_rms_percentile / 100
+        )
+        return self.min_delta_rms
 
     def forward(
         self,
@@ -76,15 +90,18 @@ class FlooredPredictedMSE(PredictedMSE):
             )
         flat = latents.flatten(0, 1).float()
         delta = features[b // n_views] - features[a // n_views]  # r_target - r_context
+        if self.min_delta_rms is None:
+            raise RuntimeError(
+                "min_delta_rms is unresolved: call resolve_floor(features) before training"
+            )
         rms = delta.pow(2).mean(dim=-1).sqrt()
-        keep = rms >= torch.quantile(rms, self.min_delta_rms_percentile / 100)
+        keep = rms >= self.min_delta_rms
         w_predict = keep.to(flat.dtype)
         w_similar = (~keep).to(flat.dtype) * self.similar_as_same_lesion
         n = w_predict.sum() + w_similar.sum()
         torch._assert(
             n > 0,
-            "no pair to score: every delta is below the percentile floor and "
-            "similar_as_same_lesion is false",
+            "no pair to score: every delta is below min_delta_rms and similar_as_same_lesion is false",
         )
         predicted, target = projector(
             torch.cat([predictor(flat[a], delta), flat[b]])
