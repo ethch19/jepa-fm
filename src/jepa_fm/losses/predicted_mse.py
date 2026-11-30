@@ -26,13 +26,16 @@ class PredictedMSE(LossTerm):
         features: torch.Tensor,
         predictor: torch.nn.Module,
         projector: torch.nn.Module,
+        indices: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if predictor is None:
             raise ValueError(
                 "predicted_mse needs a predictor: set `predictor` in the config"
             )
         n_lesions, n_views = latents.shape[:2]
-        a, b = pair_indices(n_lesions, n_views, self.pairs, self.order, latents.device)
+        a, b = indices if indices is not None else pair_indices(
+            n_lesions, n_views, self.pairs, self.order, latents.device
+        )
         if a.numel() == 0:
             raise ValueError(
                 f"no pairs for {self.pairs} with B={n_lesions}, V={n_views}: "
