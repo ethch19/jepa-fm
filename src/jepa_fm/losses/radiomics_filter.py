@@ -39,6 +39,7 @@ class FlooredPredictedMSE(PredictedMSE):
         min_delta_rms_percentile: float = 50.0,
         min_delta_rms: float | None = None,
         similar_as_same_lesion: bool = True,
+        exclude_zero_delta_rms: bool = True,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -57,7 +58,9 @@ class FlooredPredictedMSE(PredictedMSE):
         self.min_delta_rms_percentile = min_delta_rms_percentile
         self.min_delta_rms = min_delta_rms
         self.similar_as_same_lesion = bool(similar_as_same_lesion)
+        self.exclude_zero_delta_rms = bool(exclude_zero_delta_rms)
         self.branches: dict[str, torch.Tensor] = {}
+        self.above_floor_fraction = 0.0
 
     def resolve_floor(self, features: torch.Tensor | np.ndarray) -> float:
         """min_delta_rms` calculated from cohort percentile of ||r_i - r_j|| / sqrt(F)"""
@@ -95,7 +98,12 @@ class FlooredPredictedMSE(PredictedMSE):
                 "min_delta_rms is unresolved: call resolve_floor(features) before training"
             )
         rms = delta.pow(2).mean(dim=-1).sqrt()
+        if self.exclude_zero_delta_rms:  # assumes zero delta is a duplicate row
+            nonzero = rms > 0
+            torch._assert(nonzero.any(), "no pair to score: every radiomics delta is zero")
+            a, b, delta, rms = a[nonzero], b[nonzero], delta[nonzero], rms[nonzero]
         keep = rms >= self.min_delta_rms
+        self.above_floor_fraction = float(keep.float().mean())  # of the scored pairs
         w_predict = keep.to(flat.dtype)
         w_similar = (~keep).to(flat.dtype) * self.similar_as_same_lesion
         n = w_predict.sum() + w_similar.sum()

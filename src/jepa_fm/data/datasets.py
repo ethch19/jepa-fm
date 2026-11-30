@@ -9,12 +9,15 @@ import monai.transforms as mai_tf
 import pyarrow.parquet as pq
 
 from jepa_fm.data.utils import (
+    PairOrder,
+    PairType,
     VoxelFormat,
     SplitType,
     load_col_file,
     centroid_crop,
     load_file,
 )
+from jepa_fm.losses.utils import pair_indices
 from jepa_fm.transforms import RandomZoom
 
 PARQUET_META_KEY = b"jepa_radiomics"
@@ -47,6 +50,8 @@ def load_lesions(
         if file.is_file() and file.suffix in _EXTENSIONS:
             if _is_radiomics_cache(file):
                 continue
+            if file.suffix == ".parquet" and "node_id" not in pq.read_schema(file).names:
+                continue  # e.g. pairs.parquet beside the metadata: not a lesion table
             tabular = load_col_file(
                 file,
                 cols=[
@@ -150,10 +155,14 @@ class PretrainDataset(Dataset):
         views: int = 1,
         inference: bool = False,
         voxel_format: VoxelFormat = VoxelFormat.REVERSED,
+        pairs: PairType | str | None = None,
+        order: PairOrder | str = PairOrder.COMBINATION,
     ):
         self.split = split
         self.meta_dir = Path(meta_dir)
         self.views = views
+        self.pairs = None if pairs is None else PairType(pairs)
+        self.order = PairOrder(order)
         self.crop_size = tuple(int(round(s)) for s in crop_size)
         self.spatial_dims = len(self.crop_size)
         self.voxel_format = (
@@ -249,8 +258,12 @@ class PretrainDataset(Dataset):
             return centroid_crop(slice_, centroid[1:], self.crop_size)[None]
         return centroid_crop(img, centroid, self.crop_size)
 
+    def pairs_of(self, lesion_ids) -> tuple[torch.Tensor, torch.Tensor]:
+        """The batch's (a, b) into B * views, exactly as the loss terms index them"""
+        return pair_indices(len(lesion_ids), self.views, self.pairs, self.order)
+
     def __getitem__(self, idx: int):
-        """Returns (V, *crop_size) of the same tumour crop"""
+        """Returns (V, *crop_size) of the same tumour crop, then the lesion index"""
         row = self.records[idx]
         img = load_file(row.npy_img_path)
 
@@ -265,4 +278,5 @@ class PretrainDataset(Dataset):
         else:
             features = torch.from_numpy(self.features[self.row_of[row.uuid]])
 
-        return torch.stack(views), row.uuid, row.dataset, features
+        item = torch.stack(views), row.uuid, row.dataset, features
+        return (*item, idx) if self.pairs is not None else item
