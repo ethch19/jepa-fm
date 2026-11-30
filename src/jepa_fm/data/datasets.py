@@ -23,7 +23,6 @@ _EXTENSIONS = [".csv", ".parquet"]
 
 
 def _is_radiomics_cache(file: Path) -> bool:
-    """Caches written by the radiomics CLI carry PARQUET_META_KEY in their schema."""
     if file.suffix != ".parquet":
         return False
     return PARQUET_META_KEY in (pq.read_schema(file).metadata or {})
@@ -214,13 +213,22 @@ class PretrainDataset(Dataset):
                     )
                 origin[str(uuid)] = cache_path
 
-        missing = [row.uuid for row in self.records if str(row.uuid) not in origin]
-        if missing:
+        missing = [row for row in self.records if str(row.uuid) not in origin]
+        if len(missing) == len(self.records):
             names = ", ".join(path.name for path in caches)
             raise RuntimeError(
-                f"radiomics caches {names}: {len(missing)} of "
-                f"{len(self.records)} records missing, first {missing[0]!r}"
+                f"radiomics caches {names} match none of the {len(self.records)} "
+                "records: wrong cache or wrong meta_path"
             )
+        if missing:
+            names = ", ".join(path.name for path in caches)
+            print(
+                f"{names}: dropped {len(missing)} of {len(self.records)} records "
+                f"with no radiomics row, first {missing[0].uuid!r}"
+            )
+            self.records = [
+                row for row in self.records if str(row.uuid) in origin
+            ]
 
         frame = pd.concat(frames.values())
 
