@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +28,6 @@ class RadiomicsExtractor:
         self,
         params_path: str | Path | None = None,
         bin_width: float | None = None,
-        label: int = 1,
     ):
         from radiomics import featureextractor, setVerbosity
         import SimpleITK
@@ -35,7 +35,6 @@ class RadiomicsExtractor:
         setVerbosity(logging.ERROR)
         self.params_path = Path(params_path or DEFAULT_PARAMS)
         self.bin_width = bin_width
-        self.label = label
         self.feature_names: list[str] | None = None
         self._sitk = SimpleITK
         self.extractor = featureextractor.RadiomicsFeatureExtractor(
@@ -43,10 +42,7 @@ class RadiomicsExtractor:
             **({} if bin_width is None else {"binWidth": bin_width}),
         )
 
-    def __call__(
-        self, volume: np.ndarray, mask: np.ndarray, label: int | None = None
-    ) -> np.ndarray:
-        """((D, H, W) image, (D, H, W) binary mask) -> (F,) float32, sorted-name order."""
+    def __call__(self, volume: np.ndarray, mask: np.ndarray) -> np.ndarray:
         array = np.asarray(mask)
         if array.max(initial=0) > 1:
             raise ValueError(
@@ -55,7 +51,6 @@ class RadiomicsExtractor:
         result = self.extractor.execute(
             self._sitk.GetImageFromArray(np.asarray(volume, dtype=np.float32)),
             self._sitk.GetImageFromArray(array.astype(np.uint8)),
-            label=self.label if label is None else label,
         )
         names = [k for k in sorted(result) if not k.startswith("diagnostics")]
         if self.feature_names is None:
@@ -65,7 +60,6 @@ class RadiomicsExtractor:
 
 
 def get_optimal_jobs() -> int:
-    """70% of the cores; workers run one BLAS thread each (see _radiomics_cli)."""
     return max(1, int((os.cpu_count() or 1) * 0.70))
 
 
@@ -79,13 +73,40 @@ def _extractor() -> RadiomicsExtractor:
     return _EXTRACTOR
 
 
-def _extract(record: Lesion) -> tuple[str, list[str], np.ndarray]:
-    """Whole image and whole mask: the features never depend on a crop."""
+def _component_label(uuid: str) -> int:
+    return int(uuid.rsplit("_c", 1)[1]) + 1
+
+
+def _component_mask(mask: np.ndarray, label: int) -> np.ndarray:
+    import SimpleITK
+
+    labelled = SimpleITK.RelabelComponent(
+        SimpleITK.ConnectedComponent(
+            SimpleITK.Cast(
+                SimpleITK.GetImageFromArray(np.asarray(mask, dtype=np.uint8)),
+                SimpleITK.sitkUInt8,
+            )
+        ),
+        sortByObjectSize=True,
+    )
+    return SimpleITK.GetArrayFromImage(labelled) == label
+
+
+def _extract(
+    record: Lesion, min_voxels: int
+) -> tuple[str, list[str], np.ndarray] | None:
     image = load_file(record.npy_img_path)
-    mask = load_file(record.npy_mask_path)
+    component = _component_mask(
+        load_file(record.npy_mask_path), _component_label(record.uuid)
+    )
+    points = np.argwhere(component)
+    extent = (np.ptp(points, axis=0) + 1) if len(points) else np.zeros(3)
+    # pyradiomics requires ROI to span >1 voxel on at least 2 axes
+    if len(points) < min_voxels or np.count_nonzero(extent > 1) < 2:
+        return None
     extractor = _extractor()
     try:
-        values = extractor(image, mask)
+        values = extractor(image, component)
     except Exception as err:
         raise RuntimeError(f"{record.uuid}: radiomics failed") from err
     assert extractor.feature_names is not None
@@ -127,6 +148,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"multi-processes. default {get_optimal_jobs()}",
     )
     parser.add_argument("--limit", type=int, help="first N records only")
+    parser.add_argument(
+        "--min-voxels",
+        type=int,
+        default=10,
+        help="drop components smaller than this; below it pyradiomics returns all-NaN "
+        "textures (74 of DeepLesion's 2,377 components are under 10 voxels)",
+    )
     return parser.parse_args(argv)
 
 
@@ -140,16 +168,25 @@ def main(argv: list[str] | None = None) -> None:
     voxel_format = VoxelFormat(args.voxel_format)
     records = load_lesions(args.meta_path, SplitType.TRAIN, voxel_format)[: args.limit]
     tasks = records
+    extract = partial(_extract, min_voxels=args.min_voxels)
 
     started = time.perf_counter()
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             results = list(
-                tqdm(pool.map(_extract, tasks), total=len(tasks), unit="lesion")
+                tqdm(pool.map(extract, tasks), total=len(tasks), unit="lesion")
             )
     else:
-        results = [_extract(task) for task in tqdm(tasks, unit="lesion")]
+        results = [extract(task) for task in tqdm(tasks, unit="lesion")]
     elapsed = time.perf_counter() - started
+
+    dropped = [r for r in results if r is None]
+    results = [r for r in results if r is not None]
+    if not results:
+        raise SystemExit(
+            f"no component reached --min-voxels {args.min_voxels} in {len(records)} "
+            f"records; lower it or check the masks"
+        )
 
     names = results[0][1]
     for uuid, row_names, _ in results:
@@ -161,8 +198,6 @@ def main(argv: list[str] | None = None) -> None:
 
     features, names = _drop_all_nan(features, names)
     n_raw = int(features.shape[1])
-    # Raw values, dropped only where extraction itself produced no number: the
-    # cache must not depend on which datasets were in this run.
     keep = np.isfinite(features).all(axis=0)
     features = features[:, keep]
     names = [name for name, kept in zip(names, keep, strict=True) if kept]
@@ -185,9 +220,11 @@ def main(argv: list[str] | None = None) -> None:
         "params_sha256": params_hash(DEFAULT_PARAMS),
         "split": SplitType.TRAIN.value,
         "voxel_format": str(voxel_format),
-        "region": "full_mask",
-        "label": 1,
+        "region": "component",
+        "label": "_c<k> in node_id -> pyradiomics label k+1",
+        "min_voxels": args.min_voxels,
         "n_records": len(records),
+        "n_dropped": len(dropped),
         "n_features_raw": n_raw,
         "n_features": int(features.shape[1]),
         "library": {"pyradiomics": radiomics_version},
@@ -201,9 +238,14 @@ def main(argv: list[str] | None = None) -> None:
     pq.write_table(table, out, compression="zstd")
 
     print(
-        f"{len(records)} lesions x {features.shape[1]} features in {elapsed:.1f}s "
-        f"({elapsed / max(1, len(records)):.2f}s/lesion, {workers} workers)"
+        f"{len(results)} lesions x {features.shape[1]} features in {elapsed:.1f}s "
+        f"({elapsed / max(1, len(results)):.2f}s/lesion, {workers} workers)"
     )
+    if dropped:
+        print(
+            f"dropped {len(dropped)} of {len(records)} component(s): under {args.min_voxels} "
+            f"voxels or flat in 2 axes"
+        )
     print(
         f"features {n_extracted} -> {features.shape[1]}: "
         + ", ".join(f"{s['stage']} -{s['removed']}" for s in selection)
