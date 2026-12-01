@@ -47,14 +47,14 @@ def _nvml(device_index: int):
 
 def system_metrics(device: torch.device) -> dict[str, float]:
     values: dict[str, float] = {
-        "system/system_memory_usage_megabytes": psutil.virtual_memory().used / 1e6,
+        "system/system_memory_usage_gigabytes": psutil.virtual_memory().used / 1e9,
         "system/cpu_utilization_percentage": float(psutil.cpu_percent()),
     }
     if device.type != "cuda":
         return values
     index = device.index or 0
     free, total = torch.cuda.mem_get_info(device)
-    values[f"system/gpu_{index}_memory_usage_megabytes"] = (total - free) / 1e6
+    values[f"system/gpu_{index}_memory_usage_gigabytes"] = (total - free) / 1e9
     handle = _nvml(index)
     if handle is None:
         return values
