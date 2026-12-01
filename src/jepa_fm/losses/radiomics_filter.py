@@ -114,7 +114,7 @@ class FlooredPredictedMSE(PredictedMSE):
             n > 0,
             "no pair to score: every delta is below min_delta_rms and similar_as_same_lesion is false",
         )
-        self.n = int(n)  # logged as pairs/n
+        self.n = int(n)  # logged as pairs/scored
         predicted, target = projector(
             torch.cat([predictor(flat[a], delta), flat[b]])
         ).chunk(2)

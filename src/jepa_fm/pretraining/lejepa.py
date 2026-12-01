@@ -2,7 +2,6 @@ import itertools
 import math
 import os
 import subprocess
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -177,8 +176,8 @@ def train_step(
     for term in loss_fn.terms.values():
         if (n := getattr(term, "n", 0)) > 0: # metrics for delta-radiomics floor splits
             metrics |= {
-                "pairs/n": float(n),
-                "pairs/kept": float(getattr(term, "above_floor_fraction")),
+                "pairs/scored": float(n),
+                "pairs/above_floor": float(getattr(term, "above_floor_fraction")),
             }
     return metrics
 
@@ -194,7 +193,6 @@ def _term_grad_norms(
     norms: dict[str, float] = {}
     for name, value in parts.items():
         term = loss_fn.terms[name]
-        # branches are already divided by n, so each is a share of the term's value
         for branch, contribution in {"": value, **getattr(term, "branches", {})}.items():
             grads = torch.autograd.grad(
                 term.weight * contribution,
@@ -367,16 +365,15 @@ def run_probe(
     epoch: int,
     epoch_log: MetricLog,
 ) -> None:
-    started = time.perf_counter()
     embeddings, labels = extract_embeddings(
         unwrap(net), projector, loader, cfg.probe.spaces, device, AMP_DTYPE
     )
-    values: dict[str, float] = {
-        "probe/d": float(next(iter(embeddings.values())).shape[1])
-    }
+    values: dict[str, float] = {}
+    groups = group_rows(labels, cfg.probe.group_by)
+    qualify = len(embeddings) * len(groups) > 1
 
     for space, z in embeddings.items():
-        for group, rows in group_rows(labels, cfg.probe.group_by).items():
+        for group, rows in groups.items():
             idx = torch.as_tensor(rows)
             if len(idx) < 4 * z.shape[1]:
                 # a rank cannot exceed the row count
@@ -384,16 +381,14 @@ def run_probe(
                     f"probe: {space}/{group} has {len(idx)} rows, "
                     f"rankme saturates near {len(idx)}"
                 )
+            scope = f"probe/{space}/{group}/" if qualify else "probe/"
             for name, metric in metrics.items():
-                values |= {
-                    f"probe/{space}/{group}/{name}/{key}": value
-                    for key, value in metric(z[idx]).items()
-                }
+                scalars = metric(z[idx])
+                # a module that returns a value named after itself is a flat metric set,
+                # anything else is a family of sub-metrics under the module name
+                prefix = scope if name in scalars else f"{scope}{name}/"
+                values |= {f"{prefix}{key}": value for key, value in scalars.items()}
 
-    values |= {
-        "probe/n": float(len(labels)),
-        "probe/seconds": time.perf_counter() - started,
-    }
     epoch_log.log(values, step=epoch)
     epoch_log.flush()
 
