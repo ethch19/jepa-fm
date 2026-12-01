@@ -416,7 +416,10 @@ def main(cfg: DictConfig) -> None:
     train_loader = build_train_loader(cfg)
     probe_loader = build_probe_loader(cfg)
     predictor = build_predictor(cfg, train_loader.dataset.features, device)
-    net = torch.compile(net)
+    if cfg.trainer.term_grad_norms and cfg.trainer.get("torch_compile", True):
+        # per-term norms walk the graph again with retain_graph=True, which a compiled backward corrupts silently: causes inf grad norm and zeroed updates
+        raise ValueError("term_grad_norms requires torch_compile=false")
+    net = torch.compile(net) if cfg.trainer.get("torch_compile", True) else net
     loss_fn = instantiate(cfg.loss).to(device)
     for term in loss_fn.terms.values():
         if hasattr(term, "resolve_floor"):

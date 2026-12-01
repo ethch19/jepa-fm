@@ -87,7 +87,8 @@ trainer:
   epochs: 25
   log_every: 1 # step
   max_grad_norm: 3.0
-  term_grad_norms: true 
+  torch_compile: false # compiled backward cannot be walked twice, see term_grad_norms
+  term_grad_norms: true # needs torch_compile: false
   ckpt_interval: 2 # in epochs; also the probe cadence, so ~13 points over the run
   keep_last: 2 # number of ckpts to keep
   resume_from: null # path to a checkpoint to continue from
