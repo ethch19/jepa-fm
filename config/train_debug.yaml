@@ -1,9 +1,9 @@
 defaults:
-  - model: convnextv2_huge
+  - model: convnextv2_tiny
   - _self_
   - experiment: null
 
-run_name: lejepa
+run_name: lejepa_debug
 seed: 123
 
 model:
@@ -15,8 +15,8 @@ data:
   voxel_format: reversed
   crop_size: [64, 64] # for 2D, must be >=64 due to 4 convnext blocks
   views: 3
-  pairs: # pair branch when `path` is non-null; the table itself is never read here
-    path: null # e.g. /home/ethch/jepa-fm/data/pairs.parquet
+  pairs:
+    path: /home/ethch/jepa-fm/data/pairs.parquet
     mode: diff_lesion # all, same_lesion, diff_lesion
     order: combination # combination, permutation
 
@@ -31,7 +31,7 @@ scheduler:
 
 projector: # used only to compute loss terms
   _target_: jepa_fm.models.projector.Projector
-  in_dim: 2816
+  in_dim: 768
   hidden_dim: 2048
   out_dim: 768
 
@@ -54,7 +54,7 @@ loss:
       _target_: jepa_fm.losses.FlooredPredictedMSE
       pairs: diff_lesion
       order: combination
-      min_delta_rms_percentile: 50.0 # 0..100, percentile of each batch's own pair deltas
+      min_delta_rms_percentile: 50.0 # 0-100, percentile of each batch's own pair deltas
       similar_as_same_lesion: true
     sigreg: # applies to all
       _target_: jepa_fm.losses.SIGReg
@@ -65,7 +65,7 @@ loss:
 probe:
   _recursive_: true
   spaces: [enc] # enc, proj
-  samples: 11264 # caps at dataset size
+  samples: null # null = whole train cohort
   every_n_ckpt: 1
   group_by: null # null = all, dataset
   metrics:
@@ -82,14 +82,14 @@ probe:
       dead_std: 1.0e-3
 
 trainer:
-  lesions_per_batch: 64 # sigreg estimates its statistic over this axis: 0.402 x B barrier
+  lesions_per_batch: 64 
   num_workers: 8
-  epochs: 5
-  log_every: 5 # step
+  epochs: 25
+  log_every: 1 # step
   max_grad_norm: 1.0
-  term_grad_norms: true # per-term grad norms on logging steps (one extra backward each)
-  ckpt_interval: 1 # in epochs. last epoch always saved
-  keep_last: 10 # number of ckpts to keep
+  term_grad_norms: true 
+  ckpt_interval: 2 # in epochs; also the probe cadence, so ~13 points over the run
+  keep_last: 2 # number of ckpts to keep
   resume_from: null # path to a checkpoint to continue from
 
 loader:
