@@ -1,6 +1,10 @@
+import functools
 import math
 
 import mlflow
+import psutil
+import pynvml
+import torch
 
 
 class MetricLog:
@@ -30,6 +34,44 @@ class MetricLog:
             print(f"mlflow flush failed, {len(self.pending)} points kept: {exc}")
             return
         self.pending.clear()
+
+
+@functools.lru_cache(maxsize=1)
+def _nvml(device_index: int):
+    try:
+        pynvml.nvmlInit()
+        return pynvml.nvmlDeviceGetHandleByIndex(device_index)
+    except pynvml.NVMLError:
+        return None
+
+
+def system_metrics(device: torch.device) -> dict[str, float]:
+    values: dict[str, float] = {
+        "system/system_memory_usage_megabytes": psutil.virtual_memory().used / 1e6,
+        "system/cpu_utilization_percentage": float(psutil.cpu_percent()),
+    }
+    if device.type != "cuda":
+        return values
+    index = device.index or 0
+    free, total = torch.cuda.mem_get_info(device)
+    values[f"system/gpu_{index}_memory_usage_megabytes"] = (total - free) / 1e6
+    handle = _nvml(index)
+    if handle is None:
+        return values
+    try:
+        values[f"system/gpu_{index}_utilization_percentage"] = float(
+            pynvml.nvmlDeviceGetUtilizationRates(handle).gpu
+        )
+        # no canonical mlflow name: it logs memory, utilisation and power only
+        values[f"system/gpu_{index}_temperature_celsius"] = float(
+            pynvml.nvmlDeviceGetTemperature(handle, 0)
+        )
+        values[f"system/gpu_{index}_power_usage_watts"] = (
+            pynvml.nvmlDeviceGetPowerUsage(handle) / 1000
+        )
+    except pynvml.NVMLError:
+        pass  # e.g. temperature or power is unsupported on this device
+    return values
 
 
 def log_metric_figures(history: dict[str, dict[int, float]]) -> list[str]:

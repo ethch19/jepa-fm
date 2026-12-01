@@ -20,7 +20,7 @@ from jepa_fm.data.utils import PairOrder, SplitType
 from jepa_fm.models.utils import global_average_pooling
 from jepa_fm.probe import EmbeddingMetric
 from jepa_fm.probe.extract import extract_embeddings, group_rows
-from jepa_fm.utils import MetricLog, log_metric_figures
+from jepa_fm.utils import MetricLog, log_metric_figures, system_metrics
 
 AMP_DTYPE = torch.bfloat16
 
@@ -502,9 +502,14 @@ def main(cfg: DictConfig) -> None:
                 )
 
                 if step % cfg.trainer.log_every == 0:
+                    batches = len(train_loader)
                     metrics_log.log(
                         {f"train/{name}": value for name, value in metrics.items()}
-                        | {"train/lr": scheduler.get_last_lr()[0]},
+                        | {
+                            "train/lr": scheduler.get_last_lr()[0],
+                            "train/epoch": epoch + (step - 1) % batches / batches,
+                        }
+                        | system_metrics(device),
                         step=step,
                     )
 
