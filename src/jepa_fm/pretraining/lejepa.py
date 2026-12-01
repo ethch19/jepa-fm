@@ -16,7 +16,8 @@ from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
 from jepa_fm.data.datasets import PretrainDataset
-from jepa_fm.data.utils import SplitType
+from jepa_fm.data.samplers import PairPatchSampler
+from jepa_fm.data.utils import PairOrder, SplitType
 from jepa_fm.models.utils import global_average_pooling
 from jepa_fm.probe import EmbeddingMetric
 from jepa_fm.probe.extract import extract_embeddings, group_rows
@@ -25,12 +26,13 @@ from jepa_fm.utils import MetricLog, log_metric_figures
 AMP_DTYPE = torch.bfloat16
 
 
-def _loader_kwargs(cfg: DictConfig) -> dict:
+def _loader_kwargs(cfg: DictConfig, with_batch_size: bool = True) -> dict:
     kwargs = dict(
-        batch_size=cfg.trainer.lesions_per_batch,
         num_workers=cfg.trainer.num_workers,
         pin_memory=cfg.loader.pin_memory,
     )
+    if with_batch_size:  # mutually exclusive with batch_sampler, which sizes batches
+        kwargs["batch_size"] = cfg.trainer.lesions_per_batch
     if cfg.trainer.num_workers > 0:
         kwargs |= dict(
             persistent_workers=cfg.loader.persistent_workers,
@@ -41,14 +43,27 @@ def _loader_kwargs(cfg: DictConfig) -> dict:
 
 def build_train_loader(cfg: DictConfig) -> DataLoader:
     """A batch is (B, V, D, H, W): B lesions, V random views of each."""
+    pairs = cfg.data.get("pairs")
+    paired = bool(pairs and pairs.path) # pair mode for PretrainDataset
     dataset = PretrainDataset(
         SplitType.TRAIN,
         cfg.data.meta_path,
         cfg.data.crop_size,
         views=cfg.data.views,
         voxel_format=cfg.data.voxel_format,
+        **(
+            {"pairs": pairs.mode, "order": PairOrder(pairs.order)} if paired else {}
+        ),
     )
-    return DataLoader(dataset, shuffle=True, drop_last=True, **_loader_kwargs(cfg))
+    if not paired:
+        return DataLoader(dataset, shuffle=True, drop_last=True, **_loader_kwargs(cfg))
+    return DataLoader(
+        dataset,
+        batch_sampler=PairPatchSampler(
+            len(dataset), cfg.trainer.lesions_per_batch, seed=cfg.seed
+        ),
+        **_loader_kwargs(cfg, with_batch_size=False),
+    )
 
 
 def build_probe_loader(cfg: DictConfig) -> DataLoader:
@@ -107,6 +122,7 @@ def train_step(
     amp_dtype: torch.dtype | None = None,
     max_grad_norm: float | None = None,
     term_grad_norms: bool = False,
+    indices: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> dict[str, float]:
     with torch.autocast(
         imgs.device.type, dtype=amp_dtype, enabled=amp_dtype is not None
@@ -121,6 +137,7 @@ def train_step(
         features=features,
         predictor=predictor,
         projector=projector,
+        indices=indices,
     )
 
     modules = [net, projector] if predictor is None else [net, projector, predictor]
@@ -149,28 +166,34 @@ def train_step(
     }
     metrics |= {name: value.item() for name, value in parts.items()}
     metrics |= term_norms
+    for term in loss_fn.terms.values():
+        if (n := getattr(term, "n", 0)) > 0: # metrics for delta-radiomics floor splits
+            metrics |= {
+                "pairs/n": float(n),
+                "pairs/kept": float(getattr(term, "above_floor_fraction")),
+            }
     return metrics
 
 
 def _term_grad_norms(
     loss_fn: torch.nn.Module, parts: dict[str, torch.Tensor], params: list[torch.Tensor]
 ) -> dict[str, float]:
-    """||grad L_term|| per term, one extra backward pass each.
-
-    The global grad_norm hides which term is driving the step: a large invariance
-    gradient next to a near-zero sigreg gradient is the collapse signature.
-    """
+    """gradnorm respect to each loss term and branch"""
     norms: dict[str, float] = {}
     for name, value in parts.items():
-        grads = torch.autograd.grad(
-            loss_fn.terms[name].weight * value,
-            params,
-            retain_graph=True,
-            allow_unused=True,
-        )
-        used = [torch.linalg.vector_norm(g) for g in grads if g is not None]
-        if used:
-            norms[f"grad_norm/{name}"] = float(torch.linalg.vector_norm(torch.stack(used)))
+        term = loss_fn.terms[name]
+        # branches are already divided by n, so each is a share of the term's value
+        for branch, contribution in {"": value, **getattr(term, "branches", {})}.items():
+            grads = torch.autograd.grad(
+                term.weight * contribution,
+                params,
+                retain_graph=True,
+                allow_unused=True,
+            )
+            used = [torch.linalg.vector_norm(g) for g in grads if g is not None]
+            if used:
+                key = f"grad_norm/{name}/{branch}" if branch else f"grad_norm/{name}"
+                norms[key] = float(torch.linalg.vector_norm(torch.stack(used)))
     return norms
 
 
@@ -199,7 +222,6 @@ def checkpoint_dir(run_name: str, run_id: str) -> Path:
 
 
 def unwrap(net: torch.nn.Module) -> torch.nn.Module:
-    """The module behind a torch.compile wrapper, so checkpoints and probes stay eager."""
     return getattr(net, "_orig_mod", net)
 
 
@@ -263,7 +285,7 @@ def mirror_mlflow_env() -> None:
 
 
 def git_sha() -> str:
-    """Short sha of the running code"""
+    """SHA of the running code"""
     try:
         sha = subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -425,8 +447,6 @@ def main(cfg: DictConfig) -> None:
         step = 0
         n_ckpt = 0
         saved: list[Path] = []
-        # log_every already throttles, so flush each point: with the default
-        # flush_every=50 the first upload waited 50 logged points = 2500 steps
         metrics_log = MetricLog(flush_every=1)
         epoch_log = MetricLog()
         for epoch in range(start_epoch, cfg.trainer.epochs):
@@ -434,11 +454,19 @@ def main(cfg: DictConfig) -> None:
             projector.train()
             if predictor is not None:
                 predictor.train()
+            if isinstance(train_loader.batch_sampler, PairPatchSampler):
+                train_loader.batch_sampler.set_epoch(epoch)
             progress = tqdm(
                 train_loader, desc=f"epoch {epoch}", unit="batch", leave=False
             )
 
-            for imgs, _, _, features in progress:
+            for imgs, _, _, features, *lesion_ids in progress:
+                indices = None
+                if lesion_ids:  # lesion set
+                    indices = tuple(
+                        index.to(device, non_blocking=True)
+                        for index in train_loader.dataset.pairs_of(lesion_ids[0])
+                    )
                 metrics = train_step(
                     net,
                     projector,
@@ -451,6 +479,7 @@ def main(cfg: DictConfig) -> None:
                     cfg.trainer.max_grad_norm,
                     term_grad_norms=cfg.trainer.term_grad_norms
                     and (step + 1) % cfg.trainer.log_every == 0,
+                    indices=indices,
                 )
                 step += 1
                 scheduler.step()

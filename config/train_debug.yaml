@@ -15,6 +15,10 @@ data:
   voxel_format: reversed
   crop_size: [64, 64] # for 2D, must be >=64 due to 4 convnext blocks
   views: 3
+  pairs: # pair branch when `path` is non-null; the table itself is never read here
+    path: null # e.g. /home/ethch/jepa-fm/data/pairs.parquet
+    mode: diff_lesion # all, same_lesion, diff_lesion
+    order: combination # combination, permutation
 
 optim:
   _target_: torch.optim.AdamW
