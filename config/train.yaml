@@ -15,8 +15,8 @@ data:
   voxel_format: reversed
   crop_size: [96, 96, 96]
   views: 3
-  pairs: # pair branch when `path` is non-null; the table itself is never read here
-    path: null # e.g. /home/ethch/jepa-fm/data/pairs.parquet
+  pairs:
+    path: null
     mode: diff_lesion # all, same_lesion, diff_lesion
     order: combination # combination, permutation
 
@@ -54,7 +54,7 @@ loss:
       _target_: jepa_fm.losses.FlooredPredictedMSE
       pairs: diff_lesion
       order: combination
-      min_delta_rms_percentile: 50.0 # 0..100, percentile of each batch's own pair deltas
+      min_delta_rms_percentile: 50.0 # 0-100, percentile of each batch's own pair deltas
       similar_as_same_lesion: true
     sigreg: # applies to all
       _target_: jepa_fm.losses.SIGReg
@@ -86,7 +86,7 @@ trainer:
   num_workers: 8
   epochs: 100
   log_every: 50 # step
-  max_grad_norm: 1.0
+  max_grad_norm: 3.0
   term_grad_norms: true # per-term grad norms on logging steps (one extra backward each)
   ckpt_interval: 5 # in epochs. last epoch always saved
   keep_last: 10 # number of ckpts to keep

@@ -86,7 +86,7 @@ trainer:
   num_workers: 8
   epochs: 25
   log_every: 1 # step
-  max_grad_norm: 1.0
+  max_grad_norm: 3.0
   term_grad_norms: true 
   ckpt_interval: 2 # in epochs; also the probe cadence, so ~13 points over the run
   keep_last: 2 # number of ckpts to keep

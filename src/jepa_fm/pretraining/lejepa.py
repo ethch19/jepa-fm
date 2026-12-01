@@ -140,30 +140,38 @@ def train_step(
         indices=indices,
     )
 
-    modules = [net, projector] if predictor is None else [net, projector, predictor]
-    params = [
-        p for p in itertools.chain(*(m.parameters() for m in modules)) if p.requires_grad
-    ]
+    components = {"encoder": [*net.parameters(), *projector.parameters()]}
+    if predictor is not None:
+        components["predictor"] = [*predictor.parameters()]
+    params = [p for p in itertools.chain(*components.values()) if p.requires_grad]
 
     optimiser.zero_grad(set_to_none=True)
     term_norms = _term_grad_norms(loss_fn, parts, params) if term_grad_norms else {}
     total.backward()
 
-    grads = [p for p in params if p.grad is not None]
-    if max_grad_norm:
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            grads, max_grad_norm, error_if_nonfinite=False
+    component_norms: dict[str, torch.Tensor] = {}
+    one_dim_norms: list[torch.Tensor] = []
+    for name, group in components.items():
+        grads = [p for p in group if p.grad is not None]
+        weights = [p for p in grads if p.ndim >= 2]
+        component_norms[name] = (
+            torch.nn.utils.clip_grad_norm_(weights, max_grad_norm, error_if_nonfinite=False)
+            if max_grad_norm
+            else _norm([torch.linalg.vector_norm(p.grad) for p in weights])
         )
-    else:
-        grad_norm = torch.linalg.vector_norm(
-            torch.stack([torch.linalg.vector_norm(p.grad) for p in grads])
+        one_dim_norms.append(
+            _norm([torch.linalg.vector_norm(p.grad) for p in grads if p.ndim < 2])
         )
+    grad_norm = _norm(list(component_norms.values()))
+    total_norm = _norm([grad_norm, *one_dim_norms])
     optimiser.step()
 
     metrics: dict[str, float] = {
         "loss": total.item(),
         "grad_norm": float(grad_norm),
+        "grad_norm/all": float(total_norm),
     }
+    metrics |= {f"grad_norm/{name}": float(value) for name, value in component_norms.items()}
     metrics |= {name: value.item() for name, value in parts.items()}
     metrics |= term_norms
     for term in loss_fn.terms.values():
@@ -173,6 +181,10 @@ def train_step(
                 "pairs/kept": float(getattr(term, "above_floor_fraction")),
             }
     return metrics
+
+
+def _norm(values: list[torch.Tensor]) -> torch.Tensor:
+    return torch.linalg.vector_norm(torch.stack(values)) if values else torch.zeros(())
 
 
 def _term_grad_norms(
