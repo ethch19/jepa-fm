@@ -19,8 +19,9 @@ class CosineDistance(LossTerm):
         pairs: PairType | str = PairType.SAME_LESION,
         order: PairOrder | str = PairOrder.COMBINATION,
         weight: float = 1.0,
+        warmup_steps: int = 0,
     ):
-        super().__init__(weight)
+        super().__init__(weight, warmup_steps)
         self.pairs = PairType(pairs)
         self.order = PairOrder(order)
 

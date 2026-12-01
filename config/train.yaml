@@ -58,9 +58,6 @@ loss:
       similar_as_same_lesion: true
     sigreg: # applies to all
       _target_: jepa_fm.losses.SIGReg
-      # 0.1 collapses at 14 lesions per batch (MSE wins, probe goes rank-1) while it is
-      # fine at 64. 0.46 = 0.1 * 64/14, measured to keep the rank alive at 14 lesions.
-      # shortcut: calibrated for 14 lesions x 3 views; re-derive if either changes materially.
       weight: 0.46
       knots: 17
       num_proj: 1024

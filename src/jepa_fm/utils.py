@@ -55,6 +55,16 @@ def system_metrics(device: torch.device) -> dict[str, float]:
     index = device.index or 0
     free, total = torch.cuda.mem_get_info(device)
     values[f"system/gpu_{index}_memory_usage_gigabytes"] = (total - free) / 1e9
+    # distinguishes tensor memory from allocator reservation when diagnosing growth
+    values[f"system/gpu_{index}_allocated_gigabytes"] = (
+        torch.cuda.memory_allocated(device) / 1e9
+    )
+    values[f"system/gpu_{index}_reserved_gigabytes"] = (
+        torch.cuda.memory_reserved(device) / 1e9
+    )
+    values[f"system/gpu_{index}_peak_reserved_gigabytes"] = (
+        torch.cuda.max_memory_reserved(device) / 1e9
+    )
     handle = _nvml(index)
     if handle is None:
         return values

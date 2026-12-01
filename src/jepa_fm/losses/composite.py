@@ -4,9 +4,16 @@ from abc import ABC, abstractmethod
 
 
 class LossTerm(nn.Module, ABC):
-    def __init__(self, weight: float = 1.0):
+    def __init__(self, weight: float = 1.0, warmup_steps: int = 0):
         super().__init__()
         self.weight = float(weight)
+        self.warmup_steps = int(warmup_steps)
+
+    def scale(self, step: int | None = None) -> float:
+        """Linear ramp to 1.0 over the first `warmup_steps` steps, then flat"""
+        if self.warmup_steps <= 0 or step is None:
+            return 1.0
+        return min(1.0, (step + 1) / self.warmup_steps)
 
     @abstractmethod
     def forward(self, z: torch.Tensor, **ctx) -> torch.Tensor:
@@ -22,11 +29,11 @@ class CompositeLoss(nn.Module):
         self.terms = nn.ModuleDict(terms)
 
     def forward(
-        self, z: torch.Tensor, **ctx
+        self, z: torch.Tensor, *, step: int | None = None, **ctx
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         values = {name: term(z, **ctx) for name, term in self.terms.items()}
-        total = sum(
-            (self.terms[name].weight * value for name, value in values.items()),
-            start=z.new_zeros(()),
-        )
+        total = z.new_zeros(())
+        for name, value in values.items():
+            term = self.terms[name]
+            total = total + term.scale(step) * term.weight * value
         return total, values

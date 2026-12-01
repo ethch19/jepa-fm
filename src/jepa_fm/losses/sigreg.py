@@ -4,8 +4,14 @@ from jepa_fm.losses.composite import LossTerm
 
 
 class SIGReg(LossTerm):
-    def __init__(self, knots: int = 17, num_proj: int = 256, weight: float = 1.0):
-        super().__init__(weight)
+    def __init__(
+        self,
+        knots: int = 17,
+        num_proj: int = 256,
+        weight: float = 1.0,
+        warmup_steps: int = 0,
+    ):
+        super().__init__(weight, warmup_steps)
         self.num_proj = num_proj
 
         t = torch.linspace(0, 3, knots, dtype=torch.float32)

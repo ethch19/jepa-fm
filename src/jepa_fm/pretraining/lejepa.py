@@ -43,16 +43,14 @@ def _loader_kwargs(cfg: DictConfig, with_batch_size: bool = True) -> dict:
 def build_train_loader(cfg: DictConfig) -> DataLoader:
     """A batch is (B, V, D, H, W): B lesions, V random views of each."""
     pairs = cfg.data.get("pairs")
-    paired = bool(pairs and pairs.path) # pair mode for PretrainDataset
+    paired = bool(pairs and pairs.path)  # pair mode for PretrainDataset
     dataset = PretrainDataset(
         SplitType.TRAIN,
         cfg.data.meta_path,
         cfg.data.crop_size,
         views=cfg.data.views,
         voxel_format=cfg.data.voxel_format,
-        **(
-            {"pairs": pairs.mode, "order": PairOrder(pairs.order)} if paired else {}
-        ),
+        **({"pairs": pairs.mode, "order": PairOrder(pairs.order)} if paired else {}),
     )
     if not paired:
         return DataLoader(dataset, shuffle=True, drop_last=True, **_loader_kwargs(cfg))
@@ -122,6 +120,7 @@ def train_step(
     max_grad_norm: float | None = None,
     term_grad_norms: bool = False,
     indices: tuple[torch.Tensor, torch.Tensor] | None = None,
+    step: int | None = None,
 ) -> dict[str, float]:
     with torch.autocast(
         imgs.device.type, dtype=amp_dtype, enabled=amp_dtype is not None
@@ -137,6 +136,7 @@ def train_step(
         predictor=predictor,
         projector=projector,
         indices=indices,
+        step=step,
     )
 
     components = {"encoder": [*net.parameters(), *projector.parameters()]}
@@ -154,7 +154,9 @@ def train_step(
         grads = [p for p in group if p.grad is not None]
         weights = [p for p in grads if p.ndim >= 2]
         component_norms[name] = (
-            torch.nn.utils.clip_grad_norm_(weights, max_grad_norm, error_if_nonfinite=False)
+            torch.nn.utils.clip_grad_norm_(
+                weights, max_grad_norm, error_if_nonfinite=False
+            )
             if max_grad_norm
             else _norm([torch.linalg.vector_norm(p.grad) for p in weights])
         )
@@ -170,11 +172,15 @@ def train_step(
         "grad_norm": float(grad_norm),
         "grad_norm/all": float(total_norm),
     }
-    metrics |= {f"grad_norm/{name}": float(value) for name, value in component_norms.items()}
+    metrics |= {
+        f"grad_norm/{name}": float(value) for name, value in component_norms.items()
+    }
     metrics |= {name: value.item() for name, value in parts.items()}
     metrics |= term_norms
-    for term in loss_fn.terms.values():
-        if (n := getattr(term, "n", 0)) > 0: # metrics for delta-radiomics floor splits
+    for name, term in loss_fn.terms.items():
+        if term.warmup_steps > 0:
+            metrics[f"{name}/scale"] = term.scale(step)
+        if (n := getattr(term, "n", 0)) > 0:  # metrics for delta-radiomics floor splits
             metrics |= {
                 "pairs/scored": float(n),
                 "pairs/above_floor": float(getattr(term, "above_floor_fraction")),
@@ -193,7 +199,10 @@ def _term_grad_norms(
     norms: dict[str, float] = {}
     for name, value in parts.items():
         term = loss_fn.terms[name]
-        for branch, contribution in {"": value, **getattr(term, "branches", {})}.items():
+        for branch, contribution in {
+            "": value,
+            **getattr(term, "branches", {}),
+        }.items():
             grads = torch.autograd.grad(
                 term.weight * contribution,
                 params,
@@ -490,6 +499,7 @@ def main(cfg: DictConfig) -> None:
                     term_grad_norms=cfg.trainer.term_grad_norms
                     and (step + 1) % cfg.trainer.log_every == 0,
                     indices=indices,
+                    step=step,
                 )
                 step += 1
                 scheduler.step()
