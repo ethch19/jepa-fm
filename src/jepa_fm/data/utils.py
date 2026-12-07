@@ -1,7 +1,23 @@
+import json
 import numpy as np
 from enum import StrEnum, auto
 import pandas as pd
+import pyarrow.parquet as pq
 from pathlib import Path
+
+PARQUET_META_KEY = b"jepa_radiomics"
+FEATURES_KEY = b"jepa_features"
+LESION_KEY = b"jepa_lesions"
+PAIRS_KEY = b"jepa_pairs"
+BATCHES_KEY = b"jepa_batches"
+
+
+def read_schema_meta(path: str | Path, key: bytes) -> dict:
+    """json.loads of a parquet file's schema metadata; ValueError if the key is absent"""
+    metadata = pq.read_schema(path).metadata or {}
+    if key not in metadata:
+        raise ValueError(f"{Path(path).name}: no {key!r} schema metadata")
+    return json.loads(metadata[key])
 
 
 class SplitType(StrEnum):
@@ -14,6 +30,10 @@ class VoxelFormat(StrEnum):
     STANDARD = auto()
     REVERSED = auto()
 
+    def coords(self) -> tuple[str, str, str]:
+        cols = ("centroid_x", "centroid_y", "centroid_z")
+        return cols if self is VoxelFormat.STANDARD else cols[::-1]
+
 
 class PairType(StrEnum):
     ALL = auto()
@@ -22,13 +42,7 @@ class PairType(StrEnum):
 
 
 class PairOrder(StrEnum):
-    """Whether each pair is produced once or in both directions.
-
-    Only asymmetric terms can tell the difference; a squared distance gives the
-    same value either way. COMBINATION keeps the roles meaningful: pairs are
-    (a, b) with a < b, so with views: 2 the first view is always the context and
-    the second always the target.
-    """
+    """Whether each pair is produced once or in both directions."""
 
     COMBINATION = auto()  # one pair per pair of images
     PERMUTATION = auto()  # (a, b) and (b, a)

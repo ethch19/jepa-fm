@@ -13,7 +13,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from tqdm import tqdm
 
-from jepa_fm.data.datasets import PARQUET_META_KEY, Lesion, load_lesions
+from jepa_fm.data.lesions import (
+    PARQUET_META_KEY,
+    Lesion,
+    load_lesions,
+    write_lesion_table,
+)
 from jepa_fm.data.utils import SplitType, VoxelFormat, load_file
 
 DEFAULT_PARAMS = Path(__file__).parents[3] / "config" / "radiomics.yaml"
@@ -138,9 +143,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "files carrying the radiomics metadata",
     )
     parser.add_argument(
+        "--lesions-out",
+        type=Path,
+        default=None,
+        help="cleaned lesion table, default <out>_lesions.parquet",
+    )
+    parser.add_argument(
         "--voxel-format",
         default=VoxelFormat.REVERSED.value,
         choices=[v.value for v in VoxelFormat],
+        help="axis order of the .npy volumes, recorded in the lesion table",
     )
     parser.add_argument(
         "--workers",
@@ -164,9 +176,11 @@ def main(argv: list[str] | None = None) -> None:
     if workers < 1:
         raise SystemExit(f"--workers must be 1 or more, got {workers}")
     out = args.out.with_suffix(".parquet")
-
+    lesions_out = args.lesions_out or out.with_name(f"{out.stem}_lesions.parquet")
     voxel_format = VoxelFormat(args.voxel_format)
-    records = load_lesions(args.meta_path, SplitType.TRAIN, voxel_format)[: args.limit]
+    records = load_lesions(args.meta_path, SplitType.TRAIN, VoxelFormat.STANDARD)[
+        : args.limit
+    ]
     tasks = records
     extract = partial(_extract, min_voxels=args.min_voxels)
 
@@ -181,6 +195,9 @@ def main(argv: list[str] | None = None) -> None:
     elapsed = time.perf_counter() - started
 
     dropped = [r for r in results if r is None]
+    survived = [
+        record for record, result in zip(records, results) if result is not None
+    ]
     results = [r for r in results if r is not None]
     if not results:
         raise SystemExit(
@@ -219,7 +236,6 @@ def main(argv: list[str] | None = None) -> None:
         "params_path": str(DEFAULT_PARAMS),
         "params_sha256": params_hash(DEFAULT_PARAMS),
         "split": SplitType.TRAIN.value,
-        "voxel_format": str(voxel_format),
         "region": "component",
         "label": "_c<k> in node_id -> pyradiomics label k+1",
         "min_voxels": args.min_voxels,
@@ -236,6 +252,7 @@ def main(argv: list[str] | None = None) -> None:
     }
     table = table.replace_schema_metadata({PARQUET_META_KEY: json.dumps(meta).encode()})
     pq.write_table(table, out, compression="zstd")
+    n_lesions = write_lesion_table(survived, uuids, lesions_out, voxel_format)
 
     print(
         f"{len(results)} lesions x {features.shape[1]} features in {elapsed:.1f}s "
@@ -250,6 +267,7 @@ def main(argv: list[str] | None = None) -> None:
         f"features {n_extracted} -> {features.shape[1]}: "
         + ", ".join(f"{s['stage']} -{s['removed']}" for s in selection)
     )
+    print(f"wrote {lesions_out} ({n_lesions} lesions, {voxel_format.value})")
     print(f"wrote {out}")
 
 

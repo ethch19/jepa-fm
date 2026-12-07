@@ -1,125 +1,26 @@
-import pandas as pd
-from pathlib import Path
 import numpy as np
+from pathlib import Path
+import pandas as pd
 import torch
 from torch.utils.data import Dataset
 from torchvision.transforms import v2
-from typing import NamedTuple
 import monai.transforms as mai_tf
 import pyarrow.parquet as pq
 
+from jepa_fm.data.lesions import (
+    _is_radiomics_cache,
+    load_lesions,
+)
 from jepa_fm.data.utils import (
     PairOrder,
     PairType,
     VoxelFormat,
     SplitType,
-    load_col_file,
     centroid_crop,
     load_file,
 )
 from jepa_fm.losses.utils import pair_indices
 from jepa_fm.transforms import RandomZoom
-
-PARQUET_META_KEY = b"jepa_radiomics"
-
-_EXTENSIONS = [".csv", ".parquet"]
-
-
-def _is_radiomics_cache(file: Path) -> bool:
-    if file.suffix != ".parquet":
-        return False
-    return PARQUET_META_KEY in (pq.read_schema(file).metadata or {})
-
-
-class Lesion(NamedTuple):
-    uuid: str
-    npy_img_path: str
-    npy_mask_path: str
-    centroid: tuple[float, float, float]
-    dataset: str  # stem of the metadata file
-
-
-def load_lesions(
-    meta_dir: str | Path,
-    split: SplitType,
-    voxel_format: VoxelFormat,
-) -> list[Lesion]:
-    meta_dir = Path(meta_dir)
-    data_dfs = []
-    for file in meta_dir.rglob("*"):
-        if file.is_file() and file.suffix in _EXTENSIONS:
-            if _is_radiomics_cache(file):
-                continue
-            if file.suffix == ".parquet" and "node_id" not in pq.read_schema(file).names:
-                continue  # e.g. pairs.parquet beside the metadata: not a lesion table
-            tabular = load_col_file(
-                file,
-                cols=[
-                    "node_id",
-                    "scan_id",
-                    "cohort",
-                    "npy_img_path",
-                    "npy_seg_path",
-                    "centroid_x",
-                    "centroid_y",
-                    "centroid_z",
-                ],
-            )
-
-            npy_only = tabular["npy_img_path"].str.endswith(".npy", na=False) & tabular[
-                "npy_seg_path"
-            ].str.endswith(".npy", na=False)
-
-            if not npy_only.all():
-                print(f"{file}: dropped {(~npy_only).sum()} rows")
-
-            data_dfs.append(
-                tabular.loc[npy_only & (tabular["cohort"] == split)].assign(
-                    dataset=file.stem
-                )
-            )
-
-    samples = pd.concat(data_dfs, ignore_index=True) if data_dfs else pd.DataFrame()
-
-    if samples.empty:
-        raise RuntimeError(f"No files found under {meta_dir} with {_EXTENSIONS}")
-
-    duplicated = samples["node_id"].duplicated()
-    if duplicated.any():
-        raise RuntimeError(
-            f"{int(duplicated.sum())} duplicate node_id(s) under {meta_dir}, "
-            f"first {samples.loc[duplicated, 'node_id'].iloc[0]!r}"
-        )
-
-    samples = samples.sort_values(by="node_id", ascending=True).reset_index(drop=True)
-
-    match voxel_format:
-        case VoxelFormat.STANDARD:
-            records = [
-                Lesion(
-                    row.node_id,
-                    row.npy_img_path,
-                    row.npy_seg_path,
-                    (row.centroid_x, row.centroid_y, row.centroid_z),
-                    row.dataset,
-                )
-                for row in samples.itertuples(index=False)
-            ]
-        case VoxelFormat.REVERSED:
-            records = [
-                Lesion(
-                    row.node_id,
-                    row.npy_img_path,
-                    row.npy_seg_path,
-                    (row.centroid_z, row.centroid_y, row.centroid_x),
-                    row.dataset,
-                )
-                for row in samples.itertuples(index=False)
-            ]
-        case _:
-            raise RuntimeError("voxel_format not specified when initialising dataset")
-
-    return records
 
 
 class PretrainDataset(Dataset):
@@ -235,9 +136,7 @@ class PretrainDataset(Dataset):
                 f"{names}: dropped {len(missing)} of {len(self.records)} records "
                 f"with no radiomics row, first {missing[0].uuid!r}"
             )
-            self.records = [
-                row for row in self.records if str(row.uuid) in origin
-            ]
+            self.records = [row for row in self.records if str(row.uuid) in origin]
 
         frame = pd.concat(frames.values())
 
