@@ -82,7 +82,7 @@ probe:
       dead_std: 1.0e-3
 
 trainer:
-  lesions_per_batch: 64 
+  lesions_per_batch: 40
   num_workers: 8
   epochs: 25
   log_every: 1 # step
