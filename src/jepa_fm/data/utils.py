@@ -2,6 +2,7 @@ import json
 import numpy as np
 from enum import StrEnum, auto
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 from pathlib import Path
 
@@ -18,6 +19,17 @@ def read_schema_meta(path: str | Path, key: bytes) -> dict:
     if key not in metadata:
         raise ValueError(f"{Path(path).name}: no {key!r} schema metadata")
     return json.loads(metadata[key])
+
+
+def record_plan_meta(plan: "pd.DataFrame", **params) -> "pa.Table":
+    """Attach the b"jepa_batches" metadata so training can check against its config"""
+    return pa.Table.from_pandas(plan, preserve_index=False).replace_schema_metadata(
+        {BATCHES_KEY: json.dumps({**params, "n_batches": len(plan)}).encode()}
+    )
+
+
+def read_plan_meta(plan_path: str | Path) -> dict:
+    return read_schema_meta(plan_path, BATCHES_KEY)
 
 
 class SplitType(StrEnum):

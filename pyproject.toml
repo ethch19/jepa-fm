@@ -28,6 +28,7 @@ jepa-eval = "jepa_fm.evals.extract:main"
 jepa-precompute-radiomics = "jepa_fm.data._radiomics_cli:main"
 jepa-preprocess-nlst = "jepa_fm.preprocessing.nlst:main"
 jepa-build-pairs = "jepa_fm.data.build_pairs:main"
+jepa-build-batches = "jepa_fm.data.build_batches:main"
 
 [build-system]
 requires = ["hatchling"]
