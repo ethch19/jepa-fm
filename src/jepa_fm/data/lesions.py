@@ -163,15 +163,12 @@ def load_lesion_table(
     voxel_format = voxel_format or VoxelFormat(
         read_schema_meta(path, LESION_KEY)["voxel_format"]
     )
-    cols = [
-        "uuid",
-        "dataset",
-        "npy_img_path",
-        "npy_seg_path",
-        *voxel_format.coords(),
-    ]
-    table = pq.read_table(path, columns=cols)
     coords = voxel_format.coords()
+    cols = ["uuid", "dataset", "npy_img_path", "npy_seg_path", *coords]
+    present = set(pq.read_schema(path).names)
+    if missing := [col for col in cols if col not in present]:
+        raise ValueError(f"{path.name}: missing lesion column(s) {missing}")
+    table = pq.read_table(path, columns=cols)
 
     return [
         Lesion(
