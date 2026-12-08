@@ -4,7 +4,8 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 from torchvision.transforms import v2
-import monai.transforms as mai_tf
+from monai.transforms.intensity.array import RandGaussianSmooth, RandHistogramShift, ThresholdIntensity, NormalizeIntensity
+from monai.transforms.spatial.array import RandAxisFlip
 import pyarrow.parquet as pq
 
 from jepa_fm.data.lesions import (
@@ -31,11 +32,11 @@ class PretrainDataset(Dataset):
         return v2.Compose(
             [
                 RandomZoom(size=crop_size, scale=(0.6, 1)),
-                mai_tf.RandAxisFlip(prob=0.5),
-                mai_tf.RandHistogramShift(prob=0.5),
-                mai_tf.RandGaussianSmooth(prob=0.5),
-                mai_tf.ThresholdIntensity(threshold=-1024, cval=-1024),
-                mai_tf.NormalizeIntensity(subtrahend=-1024, divisor=3072),
+                RandAxisFlip(prob=0.5),
+                RandHistogramShift(prob=0.5),
+                RandGaussianSmooth(prob=0.5),
+                ThresholdIntensity(threshold=-1024, cval=-1024),
+                NormalizeIntensity(subtrahend=torch.tensor(-1024.0), divisor=torch.tensor(3072.0)),
             ]
         )
 
@@ -43,8 +44,8 @@ class PretrainDataset(Dataset):
     def inf_transform():
         return v2.Compose(
             [
-                mai_tf.ThresholdIntensity(threshold=-1024, cval=-1024),
-                mai_tf.NormalizeIntensity(subtrahend=-1024, divisor=3072),
+                ThresholdIntensity(threshold=-1024, cval=-1024),
+                NormalizeIntensity(subtrahend=torch.tensor(-1024.0), divisor=torch.tensor(3072.0)),
             ]
         )
 
@@ -159,7 +160,9 @@ class PretrainDataset(Dataset):
 
     def pairs_of(self, lesion_ids) -> tuple[torch.Tensor, torch.Tensor]:
         """The batch's (a, b) into B * views, exactly as the loss terms index them"""
-        return pair_indices(len(lesion_ids), self.views, self.pairs, self.order)
+        if self.pairs:
+            return pair_indices(len(lesion_ids), self.views, self.pairs, self.order)
+        raise ValueError(f"PairType not defined in {lesion_ids}")
 
     def __getitem__(self, idx: int):
         """Returns (V, *crop_size) of the same tumour crop, then the lesion index"""
@@ -167,9 +170,9 @@ class PretrainDataset(Dataset):
         img = load_file(row.npy_img_path)
 
         patch = self._patch(img, row.centroid)
-
+        tsfm = self.transform(self.crop_size)
         views = [
-            self.transform(patch).reshape(self.crop_size) for _ in range(self.views)
+            tsfm(patch).reshape(self.crop_size) for _ in range(self.views)
         ]
 
         if self.features is None:

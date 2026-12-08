@@ -118,6 +118,7 @@ class FlooredPredictedMSE(PredictedMSE):
         predicted, target = projector(
             torch.cat([predictor(flat[a], delta), flat[b]])
         ).chunk(2)
+        # TODO: different projector for each loss
         above = (predicted - target).pow(2).mean(dim=-1)
         left, right = projector(torch.cat([flat[a], flat[b]])).chunk(2)
         below = (left - right).pow(2).mean(dim=-1)
@@ -125,4 +126,4 @@ class FlooredPredictedMSE(PredictedMSE):
             "predict": (w_predict * above).sum() / n,
             "similar": (w_similar * below).sum() / n,
         }
-        return sum(self.branches.values())
+        return torch.stack(tuple(self.branches.values())).sum(dim=0)

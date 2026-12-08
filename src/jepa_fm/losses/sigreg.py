@@ -38,3 +38,5 @@ class SIGReg(LossTerm):
         err = (x_t.cos().mean(-3) - self.phi).square() + x_t.sin().mean(-3).square()
         statistic = (err @ self.weights) * proj.size(-2)  # (1, P)
         return statistic.mean()  # average over projections
+
+        # TODO: views of each lesion/sample averaged over for each SIGReg (within each batch), then average the SIGReg across the batch

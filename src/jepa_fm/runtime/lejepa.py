@@ -2,8 +2,10 @@ import itertools
 import math
 import os
 import subprocess
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import cast, Any
 
 import hydra
 import mlflow
@@ -18,71 +20,107 @@ from jepa_fm.data.datasets import PretrainDataset
 from jepa_fm.data.samplers import PairPatchSampler
 from jepa_fm.data.utils import PairOrder, SplitType
 from jepa_fm.models.utils import global_average_pooling
+from jepa_fm.models import ConvNeXt, Projector, ConditionedPredictor
 from jepa_fm.probe import EmbeddingMetric
 from jepa_fm.probe.extract import extract_embeddings, group_rows
 from jepa_fm.utils import MetricLog, log_metric_figures, system_metrics
+from jepa_fm.losses import CompositeLoss, LossTerm
+import jepa_fm.runtime.config as rt_config
 
 AMP_DTYPE = torch.bfloat16
 
-
-def _loader_kwargs(cfg: DictConfig, with_batch_size: bool = True) -> dict:
-    kwargs = dict(
-        num_workers=cfg.trainer.num_workers,
-        pin_memory=cfg.loader.pin_memory,
-    )
-    if with_batch_size:  # mutually exclusive with batch_sampler, which sizes batches
-        kwargs["batch_size"] = cfg.trainer.lesions_per_batch
-    if cfg.trainer.num_workers > 0:
-        kwargs |= dict(
-            persistent_workers=cfg.loader.persistent_workers,
-            prefetch_factor=cfg.loader.prefetch_factor,
-        )
-    return kwargs
-
-
-def build_train_loader(cfg: DictConfig) -> DataLoader:
+def build_train_loader(data_config: rt_config.DataConfig, trainer_config: rt_config.TrainerConfig, loader_config: rt_config.LoaderConfig, seed: int) -> tuple[DataLoader, PretrainDataset]:
     """A batch is (B, V, D, H, W): B lesions, V random views of each."""
-    pairs = cfg.data.get("pairs")
-    paired = bool(pairs and pairs.path)  # pair mode for PretrainDataset
+    pairs = data_config.pairs
+    if pairs is None or pairs.path is None:
+        pairs = None
     dataset = PretrainDataset(
-        SplitType.TRAIN,
-        cfg.data.meta_path,
-        cfg.data.crop_size,
-        views=cfg.data.views,
-        voxel_format=cfg.data.voxel_format,
-        **({"pairs": pairs.mode, "order": PairOrder(pairs.order)} if paired else {}),
+        split=SplitType.TRAIN,
+        meta_dir=data_config.meta_path,
+        crop_size=tuple(data_config.crop_size),
+        views=data_config.views,
+        voxel_format=data_config.voxel_format,
+        **({"pairs": pairs.mode, "order": PairOrder(pairs.order)} if pairs else {}),
     )
-    if not paired:
-        return DataLoader(dataset, shuffle=True, drop_last=True, **_loader_kwargs(cfg))
-    return DataLoader(
-        dataset,
-        batch_sampler=PairPatchSampler(
-            len(dataset), cfg.trainer.lesions_per_batch, seed=cfg.seed
-        ),
-        **_loader_kwargs(cfg, with_batch_size=False),
-    )
+    if not pairs:
+        if trainer_config.num_workers > 0:
+            loader = DataLoader(
+                dataset,
+                batch_size=trainer_config.lesions_per_batch,
+                shuffle=True,
+                drop_last=True,
+                num_workers=trainer_config.num_workers,
+                pin_memory=loader_config.pin_memory,
+                persistent_workers=loader_config.persistent_workers,
+                prefetch_factor=loader_config.prefetch_factor,
+            )
+        else:
+            loader = DataLoader(
+                dataset,
+                batch_size=trainer_config.lesions_per_batch,
+                shuffle=True,
+                drop_last=True,
+                num_workers=0,
+                pin_memory=loader_config.pin_memory,
+            )
+    else:
+        if trainer_config.num_workers > 0:
+            loader = DataLoader(
+                dataset,
+                batch_sampler=PairPatchSampler(
+                    len(dataset), trainer_config.lesions_per_batch, seed=seed
+                ),
+                num_workers=trainer_config.num_workers,
+                pin_memory=loader_config.pin_memory,
+                persistent_workers=loader_config.persistent_workers,
+                prefetch_factor=loader_config.prefetch_factor,
+            )
+        else:
+            loader = DataLoader(
+                dataset,
+                batch_sampler=PairPatchSampler(
+                    len(dataset), trainer_config.lesions_per_batch, seed=seed
+                ),
+                num_workers=0,
+                pin_memory=loader_config.pin_memory,
+            )
+    return loader, dataset
 
 
-def build_probe_loader(cfg: DictConfig) -> DataLoader:
+def build_probe_loader(data_config: rt_config.DataConfig, probe_config: rt_config.ProbeConfig, trainer_config: rt_config.TrainerConfig, loader_config: rt_config.LoaderConfig, seed: int) -> DataLoader:
     dataset = PretrainDataset(
         SplitType.TRAIN,
-        cfg.data.meta_path,
-        cfg.data.crop_size,
+        data_config.meta_path,
+        tuple(data_config.crop_size),
         views=1,
         inference=True,
-        voxel_format=cfg.data.voxel_format,
+        voxel_format=data_config.voxel_format,
     )
     size = len(dataset)
-    if cfg.probe.samples is not None:
-        size = min(cfg.probe.samples, size)
+    if probe_config.samples is not None:
+        size = min(probe_config.samples, size)
     indices = torch.randperm(
-        len(dataset), generator=torch.Generator().manual_seed(cfg.seed)
+        len(dataset), generator=torch.Generator().manual_seed(seed)
     )[:size].tolist()
+    subset = Subset(dataset, indices)
+    if trainer_config.num_workers > 0:
+        return DataLoader(
+            subset,
+            batch_size=trainer_config.lesions_per_batch,
+            shuffle=False,
+            drop_last=False,
+            num_workers=trainer_config.num_workers,
+            pin_memory=loader_config.pin_memory,
+            persistent_workers=False,
+            prefetch_factor=loader_config.prefetch_factor,
+        )
     return DataLoader(
-        Subset(dataset, indices),
+        subset,
+        batch_size=trainer_config.lesions_per_batch,
         shuffle=False,
         drop_last=False,
-        **_loader_kwargs(cfg) | {"persistent_workers": False},
+        num_workers=0,
+        pin_memory=loader_config.pin_memory,
     )
 
 
@@ -113,7 +151,7 @@ def train_step(
     projector: torch.nn.Module,
     predictor: torch.nn.Module | None,
     optimiser: torch.optim.Optimizer,
-    loss_fn: torch.nn.Module,
+    loss_fn: CompositeLoss,
     imgs: torch.Tensor,
     features: torch.Tensor,
     amp_dtype: torch.dtype | None = None,
@@ -152,25 +190,25 @@ def train_step(
     one_dim_norms: list[torch.Tensor] = []
     for name, group in components.items():
         grads = [p for p in group if p.grad is not None]
-        weights = [p for p in grads if p.ndim >= 2]
+        # weights = [p for p in grads if p.ndim >= 2]
         component_norms[name] = (
             torch.nn.utils.clip_grad_norm_(
-                weights, max_grad_norm, error_if_nonfinite=False
-            )
+                grads, max_grad_norm, error_if_nonfinite=False
+            ) # clip on all dimensions
             if max_grad_norm
-            else _norm([torch.linalg.vector_norm(p.grad) for p in weights])
+            else _norm([torch.linalg.vector_norm(p.grad) for p in grads])
         )
-        one_dim_norms.append(
-            _norm([torch.linalg.vector_norm(p.grad) for p in grads if p.ndim < 2])
-        )
+        # one_dim_norms.append(
+        #     _norm([torch.linalg.vector_norm(p.grad) for p in grads if p.ndim < 2])
+        # )
     grad_norm = _norm(list(component_norms.values()))
-    total_norm = _norm([grad_norm, *one_dim_norms])
+    # total_norm = _norm([grad_norm, *one_dim_norms])
     optimiser.step()
 
     metrics: dict[str, float] = {
         "loss": total.item(),
         "grad_norm": float(grad_norm),
-        "grad_norm/all": float(total_norm),
+        # "grad_norm/all": float(total_norm),
     }
     metrics |= {
         f"grad_norm/{name}": float(value) for name, value in component_norms.items()
@@ -178,8 +216,9 @@ def train_step(
     metrics |= {name: value.item() for name, value in parts.items()}
     metrics |= term_norms
     for name, term in loss_fn.terms.items():
-        if term.warmup_steps > 0:
-            metrics[f"{name}/scale"] = term.scale(step)
+        loss_term = cast(LossTerm, term)
+        if loss_term.warmup_steps > 0:
+            metrics[f"{name}/scale"] = loss_term.scale(step)
         if (n := getattr(term, "n", 0)) > 0:  # metrics for delta-radiomics floor splits
             metrics |= {
                 "pairs/scored": float(n),
@@ -193,7 +232,9 @@ def _norm(values: list[torch.Tensor]) -> torch.Tensor:
 
 
 def _term_grad_norms(
-    loss_fn: torch.nn.Module, parts: dict[str, torch.Tensor], params: list[torch.Tensor]
+    loss_fn: CompositeLoss,
+    parts: dict[str, torch.Tensor],
+    params: Sequence[torch.Tensor],
 ) -> dict[str, float]:
     """gradnorm respect to each loss term and branch"""
     norms: dict[str, float] = {}
@@ -324,22 +365,22 @@ def git_sha() -> str:
 
 
 def build_model(
-    cfg: DictConfig, device: torch.device
-) -> tuple[torch.nn.Module, torch.nn.Module]:
-    net = instantiate(cfg.model).to(device)
-    projector = instantiate(cfg.projector).to(device)
+    model_cfg: rt_config.ModelConfig, proj_cfg: rt_config.ProjectorConfig, device: torch.device
+) -> tuple[ConvNeXt, Projector]:
+    net = cast(ConvNeXt, instantiate(model_cfg).to(device))
+    projector = cast(Projector, instantiate(proj_cfg).to(device))
     return net, projector
 
 
 def build_predictor(
-    cfg: DictConfig, features: torch.Tensor | None, device: torch.device
-) -> torch.nn.Module | None:
-    if cfg.predictor is None:
+    pred_cfg: rt_config.PredictorConfig | None, proj_cfg: rt_config.ProjectorConfig, features: torch.Tensor | None, device: torch.device
+) -> ConditionedPredictor | None:
+    if pred_cfg is None:
         return None
-    if cfg.predictor.dim != cfg.projector.in_dim:
+    if pred_cfg.dim != proj_cfg.in_dim:
         raise RuntimeError(
-            f"predictor.dim={cfg.predictor.dim} must equal projector.in_dim="
-            f"{cfg.projector.in_dim}: the predictor works in encoder space"
+            f"predictor.dim={pred_cfg.dim} must equal projector.in_dim="
+            f"{proj_cfg.in_dim}: the predictor works in encoder space"
         )
     cond_dim = 0 if features is None else features.shape[1]
     if cond_dim == 0:
@@ -348,14 +389,14 @@ def build_predictor(
             "*_radiomics.parquet (PARQUET_META_KEY in its schema) to build its "
             "conditioning input"
         )
-    return instantiate(cfg.predictor, cond_dim=cond_dim).to(device)
+    return cast(ConditionedPredictor, instantiate(pred_cfg, cond_dim=cond_dim).to(device))
 
 
 def build_optimiser(
-    cfg: DictConfig, params: list[torch.nn.Parameter]
+    optim_cfg: rt_config.OptimConfig, params: list[torch.nn.Parameter]
 ) -> torch.optim.Optimizer:
     return instantiate(
-        cfg,
+        optim_cfg,
         _convert_="all",
         params=[
             {"params": [p for p in params if p.dim() >= 2]},
@@ -365,8 +406,8 @@ def build_optimiser(
 
 
 def run_probe(
-    net: torch.nn.Module,
-    projector: torch.nn.Module,
+    net: ConvNeXt,
+    projector: Projector,
     metrics: dict[str, EmbeddingMetric],
     loader: DataLoader,
     cfg: DictConfig,
@@ -412,37 +453,68 @@ def main(cfg: DictConfig) -> None:
     if not torch.cuda.is_available():
         raise RuntimeError("No CUDA device available")
 
-    torch.manual_seed(cfg.seed)
+    typed_cfg = cast(rt_config.LeJepaConfig, OmegaConf.merge(OmegaConf.structured(rt_config.LeJepaConfig), cfg))
+
+    torch.manual_seed(typed_cfg.seed)
     device = torch.device("cuda")
     amp_dtype = AMP_DTYPE
 
-    net, projector = build_model(cfg, device)
-    train_loader = build_train_loader(cfg)
-    probe_loader = build_probe_loader(cfg)
-    predictor = build_predictor(cfg, train_loader.dataset.features, device)
-    if cfg.trainer.term_grad_norms and cfg.trainer.get("torch_compile", True):
+    net, projector = build_model(
+        model_cfg=typed_cfg.model,
+        proj_cfg=typed_cfg.projector,
+        device=device
+    )
+    train_loader, train_dataset = build_train_loader(
+        data_config=typed_cfg.data,
+        trainer_config=typed_cfg.trainer,
+        loader_config=typed_cfg.loader,
+        seed=typed_cfg.seed
+    )
+    dataset_features = train_dataset.features # conditioning features, rdmx
+    predictor_features = (None if dataset_features is None else torch.as_tensor(dataset_features, dtype=torch.float32))
+    probe_loader = build_probe_loader(
+        data_config=typed_cfg.data,
+        probe_config=typed_cfg.probe,
+        trainer_config=typed_cfg.trainer,
+        loader_config=typed_cfg.loader,
+        seed=typed_cfg.seed
+    )
+    predictor = build_predictor(
+        pred_cfg=typed_cfg.predictor,
+        proj_cfg=typed_cfg.projector,
+        features=predictor_features,
+        device=device
+    )
+    if typed_cfg.trainer.term_grad_norms and typed_cfg.trainer.torch_compile:
         # per-term norms walk the graph again with retain_graph=True, which a compiled backward corrupts silently: causes inf grad norm and zeroed updates
         raise ValueError("term_grad_norms requires torch_compile=false")
-    net = torch.compile(net) if cfg.trainer.get("torch_compile", True) else net
-    loss_fn = instantiate(cfg.loss).to(device)
+    net = (cast(ConvNeXt, torch.compile(net)) if typed_cfg.trainer.torch_compile else net)
+    loss_fn: CompositeLoss = instantiate(typed_cfg.loss).to(device)
     for term in loss_fn.terms.values():
-        if hasattr(term, "resolve_floor"):
-            term.resolve_floor(train_loader.dataset.features)
+        resolve_floor = getattr(term, "resolve_floor", None)
+        if callable(resolve_floor):
+            resolve_floor(predictor_features)
     params = [*net.parameters(), *projector.parameters()]
     if predictor is not None:
         params += [*predictor.parameters()]
-    optimiser = build_optimiser(cfg.optim, params)
-    probe_metrics = instantiate(cfg.probe.metrics)
+    optimiser = build_optimiser(typed_cfg.optim, params)
+    probe_metrics = instantiate(typed_cfg.probe.metrics)
     scheduler = build_lr_scheduler(
-        optimiser, total_steps=len(train_loader) * cfg.trainer.epochs, **cfg.scheduler
+        optimiser,
+        total_steps=len(train_loader) * typed_cfg.trainer.epochs,
+        warmup_steps=typed_cfg.scheduler.warmup_steps,
+        min_lr_ratio=typed_cfg.scheduler.min_lr_ratio
     )
     mirror_mlflow_env()
     mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "mlruns"))
     mlflow.set_experiment(os.environ.get("MLFLOW_EXPERIMENT_NAME", "jepa-fm-pretrain"))
 
-    with mlflow.start_run(run_name=cfg.run_name) as run:
-        run_ckpt_dir = checkpoint_dir(cfg.run_name, run.info.run_id)
-        resolved = OmegaConf.to_container(cfg, resolve=True)
+    with mlflow.start_run(run_name=typed_cfg.run_name) as run:
+        run_ckpt_dir = checkpoint_dir(typed_cfg.run_name, run.info.run_id)
+        resolved_container = OmegaConf.to_container(typed_cfg, resolve=True)
+        if not isinstance(resolved_container, dict):
+            raise TypeError("Resolved config must be a dictionary")
+        resolved = cast(dict[str, Any], resolved_container)
         mlflow.log_params(flatten_config(resolved))
         mlflow.log_param("ckpt_dir", str(run_ckpt_dir))
         mlflow.log_param("git_sha", git_sha())
@@ -482,9 +554,10 @@ def main(cfg: DictConfig) -> None:
             for imgs, _, _, features, *lesion_ids in progress:
                 indices = None
                 if lesion_ids:  # lesion set
-                    indices = tuple(
-                        index.to(device, non_blocking=True)
-                        for index in train_loader.dataset.pairs_of(lesion_ids[0])
+                    pair_a, pair_b = train_dataset.pairs_of(lesion_ids[0])
+                    indices = (
+                        pair_a.to(device, non_blocking=True),
+                        pair_b.to(device, non_blocking=True),
                     )
                 metrics = train_step(
                     net,
@@ -504,7 +577,7 @@ def main(cfg: DictConfig) -> None:
                 step += 1
                 scheduler.step()
                 progress.set_postfix(
-                    **{
+                    {
                         k: f"{v:.4f}"
                         for k, v in metrics.items()
                         if not k.startswith("grad_norm/")
