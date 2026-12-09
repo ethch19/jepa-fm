@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 from abc import ABC, abstractmethod
+from typing import Sequence
 
 
 class LossTerm(nn.Module, ABC):
@@ -22,16 +23,29 @@ class LossTerm(nn.Module, ABC):
 
 
 class CompositeLoss(nn.Module):
-    """Weighted sum of named loss terms"""
+    """Weighted sum of named loss terms, optionally gated per batch kind"""
 
-    def __init__(self, terms: dict[str, LossTerm]):
+    def __init__(
+        self,
+        terms: dict[str, LossTerm],
+        kinds: dict[str, Sequence[str]] | None = None,
+    ):
         super().__init__()
         self.terms = nn.ModuleDict(terms)
+        self.kinds = kinds
 
     def forward(
-        self, z: torch.Tensor, *, step: int | None = None, **ctx
+        self, z: torch.Tensor, *, kind: str | None = None, step: int | None = None, **ctx
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        values = {name: term(z, **ctx) for name, term in self.terms.items()}
+        """``kind`` is the batch's kind (mse/predicted): only the terms it lists run,
+        and the ones that did not run are absent from ``parts``."""
+        if kind is None:
+            active = self.terms
+        elif self.kinds is not None and kind in self.kinds:
+            active = {name: self.terms[name] for name in self.kinds[kind]}
+        else:
+            raise ValueError(f"no loss term owns batch kind {kind!r}")
+        values = {name: term(z, **ctx) for name, term in active.items()}
         total = z.new_zeros(())
         for name, value in values.items():
             term = self.terms[name]

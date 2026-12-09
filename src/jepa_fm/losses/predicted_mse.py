@@ -26,15 +26,15 @@ class PredictedMSE(LossTerm):
         latents: torch.Tensor,
         features: torch.Tensor,
         predictor: torch.nn.Module,
-        projector: torch.nn.Module,
-        indices: tuple[torch.Tensor, torch.Tensor] | None = None,
+        pred_projector: torch.nn.Module,
+        **ctx,
     ) -> torch.Tensor:
         if predictor is None:
             raise ValueError(
                 "predicted_mse needs a predictor: set `predictor` in the config"
             )
         n_lesions, n_views = latents.shape[:2]
-        a, b = indices if indices is not None else pair_indices(
+        a, b = pair_indices(
             n_lesions, n_views, self.pairs, self.order, latents.device
         )
         if a.numel() == 0:
@@ -45,6 +45,6 @@ class PredictedMSE(LossTerm):
         flat = latents.flatten(0, 1).float()  # (lesions * views, encoder width)
         delta = features[b // n_views] - features[a // n_views]  # r_target - r_context
         predicted = predictor(flat[a], delta)
-        out = projector(torch.cat([predicted, flat[b]]))
-        predicted, target = out.chunk(2)
+        out = pred_projector(torch.cat([predicted, flat[b]], dim=-1))
+        predicted, target = out.chunk(2, dim=-1)
         return (predicted - target).pow(2).mean()

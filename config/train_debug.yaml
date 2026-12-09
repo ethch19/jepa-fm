@@ -48,14 +48,12 @@ loss:
   terms:
     mse:
       _target_: jepa_fm.losses.LatentMSE
-      pairs: same_lesion # all, same_lesion, diff_lesion
+      pairs: all # all, same_lesion, diff_lesion
       order: combination # combination, permutation
     predicted_mse:
-      _target_: jepa_fm.losses.FlooredPredictedMSE
+      _target_: jepa_fm.losses.PredictedMSE
       pairs: diff_lesion
-      order: combination
-      min_delta_rms_percentile: 50.0 # 0-100, percentile of each batch's own pair deltas
-      similar_as_same_lesion: true
+      order: permutation # combination, permutation
     sigreg: # applies to all
       _target_: jepa_fm.losses.SIGReg
       weight: 0.1

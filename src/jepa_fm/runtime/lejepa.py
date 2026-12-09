@@ -149,6 +149,7 @@ def build_lr_scheduler(
 def train_step(
     net: torch.nn.Module,
     projector: torch.nn.Module,
+    pred_projector: torch.nn.Module,
     predictor: torch.nn.Module | None,
     optimiser: torch.optim.Optimizer,
     loss_fn: CompositeLoss,
@@ -157,7 +158,6 @@ def train_step(
     amp_dtype: torch.dtype | None = None,
     max_grad_norm: float | None = None,
     term_grad_norms: bool = False,
-    indices: tuple[torch.Tensor, torch.Tensor] | None = None,
     step: int | None = None,
 ) -> dict[str, float]:
     with torch.autocast(
@@ -173,11 +173,17 @@ def train_step(
         features=features,
         predictor=predictor,
         projector=projector,
-        indices=indices,
+        pred_projector=pred_projector,
         step=step,
     )
 
-    components = {"encoder": [*net.parameters(), *projector.parameters()]}
+    components = {
+        "encoder": [
+            *net.parameters(),
+            *projector.parameters(),
+            *pred_projector.parameters(),
+        ]
+    }
     if predictor is not None:
         components["predictor"] = [*predictor.parameters()]
     params = [p for p in itertools.chain(*components.values()) if p.requires_grad]
@@ -219,11 +225,6 @@ def train_step(
         loss_term = cast(LossTerm, term)
         if loss_term.warmup_steps > 0:
             metrics[f"{name}/scale"] = loss_term.scale(step)
-        if (n := getattr(term, "n", 0)) > 0:  # metrics for delta-radiomics floor splits
-            metrics |= {
-                "pairs/scored": float(n),
-                "pairs/above_floor": float(getattr(term, "above_floor_fraction")),
-            }
     return metrics
 
 
@@ -290,6 +291,7 @@ def save_checkpoint(
     epoch: int,
     net: torch.nn.Module,
     projector: torch.nn.Module,
+    pred_projector: torch.nn.Module,
     predictor: torch.nn.Module | None,
     optimiser: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LRScheduler,
@@ -301,6 +303,7 @@ def save_checkpoint(
             "epoch": epoch,
             "model": unwrap(net).state_dict(),
             "projector": projector.state_dict(),
+            "pred_projector": pred_projector.state_dict(),
             "predictor": None if predictor is None else predictor.state_dict(),
             "optimiser": optimiser.state_dict(),
             "scheduler": scheduler.state_dict(),
@@ -315,6 +318,7 @@ def load_checkpoint(
     path: Path,
     net: torch.nn.Module,
     projector: torch.nn.Module,
+    pred_projector: torch.nn.Module,
     predictor: torch.nn.Module | None,
     optimiser: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LRScheduler,
@@ -322,6 +326,7 @@ def load_checkpoint(
     ckpt = torch.load(path, map_location="cpu", weights_only=True)
     unwrap(net).load_state_dict(ckpt["model"])
     projector.load_state_dict(ckpt["projector"])
+    pred_projector.load_state_dict(ckpt["pred_projector"])
     if predictor is not None and ckpt.get("predictor"):
         predictor.load_state_dict(ckpt["predictor"])
     optimiser.load_state_dict(ckpt["optimiser"])
@@ -366,10 +371,14 @@ def git_sha() -> str:
 
 def build_model(
     model_cfg: rt_config.ModelConfig, proj_cfg: rt_config.ProjectorConfig, device: torch.device
-) -> tuple[ConvNeXt, Projector]:
+) -> tuple[ConvNeXt, Projector, Projector]:
     net = cast(ConvNeXt, instantiate(model_cfg).to(device))
     projector = cast(Projector, instantiate(proj_cfg).to(device))
-    return net, projector
+    # pair terms see cat([predicted, target])
+    pred_projector = cast(
+        Projector, instantiate(proj_cfg, in_dim=2 * proj_cfg.in_dim).to(device)
+    )
+    return net, projector, pred_projector
 
 
 def build_predictor(
@@ -459,7 +468,7 @@ def main(cfg: DictConfig) -> None:
     device = torch.device("cuda")
     amp_dtype = AMP_DTYPE
 
-    net, projector = build_model(
+    net, projector, pred_projector = build_model(
         model_cfg=typed_cfg.model,
         proj_cfg=typed_cfg.projector,
         device=device
@@ -490,11 +499,7 @@ def main(cfg: DictConfig) -> None:
         raise ValueError("term_grad_norms requires torch_compile=false")
     net = (cast(ConvNeXt, torch.compile(net)) if typed_cfg.trainer.torch_compile else net)
     loss_fn: CompositeLoss = instantiate(typed_cfg.loss).to(device)
-    for term in loss_fn.terms.values():
-        resolve_floor = getattr(term, "resolve_floor", None)
-        if callable(resolve_floor):
-            resolve_floor(predictor_features)
-    params = [*net.parameters(), *projector.parameters()]
+    params = [*net.parameters(), *projector.parameters(), *pred_projector.parameters()]
     if predictor is not None:
         params += [*predictor.parameters()]
     optimiser = build_optimiser(typed_cfg.optim, params)
@@ -527,6 +532,7 @@ def main(cfg: DictConfig) -> None:
                     Path(cfg.trainer.resume_from).expanduser(),
                     net,
                     projector,
+                    pred_projector,
                     predictor,
                     optimiser,
                     scheduler,
@@ -543,6 +549,7 @@ def main(cfg: DictConfig) -> None:
         for epoch in range(start_epoch, cfg.trainer.epochs):
             net.train()
             projector.train()
+            pred_projector.train()
             if predictor is not None:
                 predictor.train()
             if isinstance(train_loader.batch_sampler, PairPatchSampler):
@@ -551,17 +558,11 @@ def main(cfg: DictConfig) -> None:
                 train_loader, desc=f"epoch {epoch}", unit="batch", leave=False
             )
 
-            for imgs, _, _, features, *lesion_ids in progress:
-                indices = None
-                if lesion_ids:  # lesion set
-                    pair_a, pair_b = train_dataset.pairs_of(lesion_ids[0])
-                    indices = (
-                        pair_a.to(device, non_blocking=True),
-                        pair_b.to(device, non_blocking=True),
-                    )
+            for imgs, _, _, features, *_ in progress:
                 metrics = train_step(
                     net,
                     projector,
+                    pred_projector,
                     predictor,
                     optimiser,
                     loss_fn,
@@ -571,7 +572,6 @@ def main(cfg: DictConfig) -> None:
                     cfg.trainer.max_grad_norm,
                     term_grad_norms=cfg.trainer.term_grad_norms
                     and (step + 1) % cfg.trainer.log_every == 0,
-                    indices=indices,
                     step=step,
                 )
                 step += 1
@@ -604,6 +604,7 @@ def main(cfg: DictConfig) -> None:
                         epoch,
                         net,
                         projector,
+                        pred_projector,
                         predictor,
                         optimiser,
                         scheduler,

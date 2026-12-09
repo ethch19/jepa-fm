@@ -17,13 +17,9 @@ class LatentMSE(LossTerm):
         self.pairs = PairType(pairs)
         self.order = PairOrder(order)
 
-    def forward(self, z: torch.Tensor, *, indices=None, **ctx) -> torch.Tensor:
+    def forward(self, z: torch.Tensor, **ctx) -> torch.Tensor:
         n_lesions, n_views, _ = z.shape
-        if self.pairs is PairType.SAME_LESION:  # views of one lesion
-            indices = None
-        a, b = indices if indices is not None else pair_indices(
-            n_lesions, n_views, self.pairs, self.order, z.device
-        )
+        a, b = pair_indices(n_lesions, n_views, self.pairs, self.order, z.device)
         z = z.flatten(0, 1)  # (B * V, C) = (lesions * views, channels)
         if a.numel() == 0:
             raise ValueError(
