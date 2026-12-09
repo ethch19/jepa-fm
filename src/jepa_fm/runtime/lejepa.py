@@ -403,7 +403,7 @@ def build_model(
     projector = cast(Projector, instantiate(proj_cfg).to(device))
     # pair terms see cat([predicted, target])
     pred_projector = cast(
-        Projector, instantiate(proj_cfg, in_dim=2 * proj_cfg.in_dim).to(device)
+        Projector, instantiate(proj_cfg, in_dim=proj_cfg.out_dim).to(device)
     )
     return net, projector, pred_projector
 
@@ -413,7 +413,7 @@ def build_predictor(
 ) -> ConditionedPredictor | None:
     if pred_cfg is None:
         return None
-    if pred_cfg.dim != proj_cfg.in_dim:
+    if pred_cfg.dim != proj_cfg.out_dim:
         raise RuntimeError(
             f"predictor.dim={pred_cfg.dim} must equal projector.in_dim="
             f"{proj_cfg.in_dim}: the predictor works in encoder space"

@@ -15,7 +15,7 @@ data:
   features: /home/ethch/jepa-fm/data/train_features.parquet
   batches: /home/ethch/jepa-fm/data/batches_pure.parquet
   voxel_format: REVERSED
-  crop_size: [96, 96, 96]
+  crop_size: [64, 64, 64]
   views: 3
 
 optim:
@@ -35,7 +35,7 @@ projector: # used only to compute loss terms
 
 predictor:
   _target_: jepa_fm.models.predictor.ConditionedPredictor
-  dim: ${projector.in_dim} # must match projector.in_dim
+  dim: ${projector.out_dim}
   depth: 3
   hidden_dim: ${projector.in_dim}
   cond_hidden_dim: 1024
@@ -49,7 +49,7 @@ loss:
   terms:
     mse:
       _target_: jepa_fm.losses.LatentMSE
-      pairs: all # all, same_lesion, diff_lesion
+      pairs: same_lesion # all, same_lesion, diff_lesion
       order: combination # combination, permutation
     predicted_mse:
       _target_: jepa_fm.losses.PredictedMSE
@@ -57,7 +57,7 @@ loss:
       order: permutation # combination, permutation
     sigreg: # applies to all
       _target_: jepa_fm.losses.SIGReg
-      weight: 0.46
+      weight: 0.1
       knots: 17
       num_proj: 1024
 

@@ -35,7 +35,7 @@ projector: # used only to compute loss terms
 
 predictor:
   _target_: jepa_fm.models.predictor.ConditionedPredictor
-  dim: ${projector.in_dim} # must match projector.in_dim
+  dim: ${projector.out_dim}
   depth: 3
   hidden_dim: ${projector.in_dim}
   cond_hidden_dim: 1024
@@ -46,7 +46,7 @@ loss:
   terms:
     mse:
       _target_: jepa_fm.losses.LatentMSE
-      pairs: all # all, same_lesion, diff_lesion
+      pairs: same_lesion # all, same_lesion, diff_lesion
       order: combination # combination, permutation
     predicted_mse:
       _target_: jepa_fm.losses.PredictedMSE
@@ -78,7 +78,7 @@ probe:
       dead_std: 1.0e-3
 
 trainer:
-  lesions_per_batch: 14
+  lesions_per_batch: 10
   num_workers: 8
   epochs: 100
   log_every: 50 # step

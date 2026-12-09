@@ -42,9 +42,9 @@ class PredictedMSE(LossTerm):
                 f"no pairs for {self.pairs} with B={n_lesions}, V={n_views}: "
                 "diff_lesion needs 2+ lesions per batch"
             )
-        flat = latents.flatten(0, 1).float()  # (lesions * views, encoder width)
+        flat = z.flatten(0, 1).float()  # (lesions * views, encoder width)
         delta = features[b // n_views] - features[a // n_views]  # r_target - r_context
         predicted = predictor(flat[a], delta)
-        out = pred_projector(torch.cat([predicted, flat[b]], dim=-1))
-        predicted, target = out.chunk(2, dim=-1)
+        predicted = pred_projector(predicted)
+        target = flat[b]
         return (predicted - target).pow(2).mean()
