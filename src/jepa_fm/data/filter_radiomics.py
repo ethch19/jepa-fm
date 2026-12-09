@@ -1,6 +1,6 @@
-"""Normalise R-radiomics feature names and read CSV feature lists."""
-
 import re
+from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -20,6 +20,13 @@ class FeatureRequest(NamedTuple):
     name: str
     mask: str | None
     rank: int
+
+
+class Resolution(NamedTuple):
+    kept: list[str]
+    unmatched: list[FeatureRequest]
+    skipped_by_mask: list[FeatureRequest]
+    checked: int  # rows that survived the mask filter before the top-n cap
 
 
 def normalise_feature_name(name: str) -> tuple[str, str | None]:
@@ -73,3 +80,29 @@ def read_feature_list(path: Path) -> list[FeatureRequest]:
             )
         )
     return sorted(requests, key=lambda request: request.rank)
+
+
+def resolve(
+    requests: Sequence[FeatureRequest],
+    columns: Sequence[str],
+    mask: str,
+    n: int | None = None,
+) -> Resolution:
+    requested = [request for request in requests if request.mask == mask]
+    if not requested:
+        masks = sorted({request.mask for request in requests if request.mask})
+        raise SystemExit(f"no rows with mask {mask!r}; the feature list has {masks}")
+
+    repeats = [name for name, count in Counter(r.name for r in requested).items() if count > 1]
+    if repeats:
+        raise SystemExit(f"feature list repeats {', '.join(repeats)}")
+
+    available = set(columns)
+    unmatched = [request for request in requested if request.name not in available]
+    matched = [request.name for request in requested if request.name in available]
+    return Resolution(
+        kept=matched[:n],
+        unmatched=unmatched,
+        skipped_by_mask=[request for request in requests if request.mask != mask],
+        checked=len(requested),
+    )
