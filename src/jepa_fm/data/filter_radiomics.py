@@ -143,6 +143,9 @@ def harmonise(
         )
         features = features[:, keep]
 
+    if features.shape[1] < 2:
+        raise SystemExit(f"harmonise needs at least two features, got {features.shape[1]}")
+
     before = anova_r2(features, batch)
 
     with contextlib.redirect_stdout(io.StringIO()):
@@ -165,3 +168,58 @@ def harmonise(
         f"max {before.max():.2f} -> {after.max():.2f}"
     )
     return harmonised, dropped, keep
+
+
+def zero_mad_features(features: np.ndarray, batch: np.ndarray) -> np.ndarray:
+    keep = np.ones(features.shape[1], dtype=bool)
+    for cohort in np.unique(batch):
+        rows = features[batch == cohort]
+        keep &= np.median(np.abs(rows - np.median(rows, axis=0)), axis=0) > 0
+    return keep
+
+
+def rcv(features: np.ndarray) -> np.ndarray:
+    mad = np.median(np.abs(features - np.median(features, axis=0)), axis=0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        scores = mad / np.abs(np.median(features, axis=0))
+    return np.asarray(scores, dtype=float)
+
+
+def dedup_by_correlation(
+    features: np.ndarray, order: Sequence[int], max_abs_rho: float
+) -> list[int]:
+    matrix = pd.DataFrame(features).corr(method="spearman").abs().to_numpy()
+    kept: list[int] = []
+    for idx in order:
+        if matrix[idx, kept].max(initial=0.0) <= max_abs_rho:
+            kept.append(int(idx))
+    return kept
+
+
+def heterogeneity(
+    features: np.ndarray, batch: np.ndarray, n: int, max_abs_rho: float
+) -> tuple[list[int], list[dict], list[float]]:
+    mask = zero_mad_features(features, batch)
+    survivors = np.flatnonzero(mask)
+    dropped: list[dict] = []
+    if not mask.all():
+        dropped.append(
+            {"stage": "degenerate", "removed": int((~mask).sum()), "remaining": len(survivors)}
+        )
+
+    harmonised, combat_dropped, combat_keep = harmonise(features[:, mask], batch)
+    dropped.extend(combat_dropped)
+    survivors = survivors[combat_keep]
+
+    scores = rcv(harmonised)
+    ranked = np.argsort(-np.nan_to_num(scores, nan=0.0, posinf=0.0))[:n]
+    chosen = [int(survivors[index]) for index in ranked]
+
+    unique = dedup_by_correlation(harmonised[:, ranked], range(len(chosen)), max_abs_rho)
+    kept = [chosen[position] for position in unique]
+    if len(kept) < len(chosen):
+        dropped.append(
+            {"stage": "correlated", "removed": len(chosen) - len(kept), "remaining": len(kept)}
+        )
+
+    return kept, dropped, scores.tolist()
