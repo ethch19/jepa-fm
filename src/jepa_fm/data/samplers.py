@@ -2,12 +2,14 @@ import torch
 from torch.utils.data import Sampler
 
 
-class PairPatchSampler(Sampler[list[int]]):
-    """Lesion-set batches, random at each epoch"""
+class PreBatchSampler(Sampler[list[int]]):
+    """The batch list: its own order at epoch 0, a seeded permutation after"""
 
-    def __init__(self, n_lesions: int, lesions_per_batch: int, seed: int = 0):
-        self.n_lesions = n_lesions
-        self.lesions_per_batch = lesions_per_batch
+    def __init__(
+        self, batches: list[list[int]], kinds: list[str] | None, seed: int = 0
+    ):
+        self.batches = batches
+        self.kinds = kinds
         self.seed = seed
         self.epoch = 0
 
@@ -15,13 +17,22 @@ class PairPatchSampler(Sampler[list[int]]):
         self.epoch = epoch
 
     def __len__(self) -> int:
-        n, size = self.n_lesions, self.lesions_per_batch
-        return n // size + (n % size >= 2)
+        return len(self.batches)
+
+    def kind(self, index: int) -> str | None:
+        """The kind of batch row `index`; `None` when the batches carry no kind"""
+        return None if self.kinds is None else self.kinds[index]
+
+    def kind_at(self, position: int) -> str | None:
+        """The kind of the row this epoch yields at iteration position"""
+        return None if self.kinds is None else self.kinds[self._order()[position]]
+
+    def _order(self) -> list[int]:
+        if self.epoch == 0:
+            return list(range(len(self.batches)))
+        generator = torch.Generator().manual_seed(self.seed * 100003 + self.epoch)
+        return torch.randperm(len(self.batches), generator=generator).tolist()
 
     def __iter__(self):
-        generator = torch.Generator().manual_seed(self.seed * 100003 + self.epoch)
-        order = torch.randperm(self.n_lesions, generator=generator).tolist()
-        for start in range(0, self.n_lesions, self.lesions_per_batch):
-            batch = order[start : start + self.lesions_per_batch]
-            if len(batch) >= min(2, self.lesions_per_batch):
-                yield batch
+        for row in self._order():
+            yield self.batches[row]

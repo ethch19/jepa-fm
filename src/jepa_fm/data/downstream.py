@@ -15,7 +15,8 @@ import torch
 from omegaconf import DictConfig
 from torch.utils.data import Dataset
 
-from jepa_fm.data.datasets import Lesion, PretrainDataset
+from jepa_fm.data.datasets import PretrainDataset
+from jepa_fm.data.lesions import Lesion
 from jepa_fm.data.utils import VoxelFormat, centroid_crop, load_col_file, load_file
 
 REQUIRED_COLUMNS = ("node_id", "npy_img_path", "centroid_x", "centroid_y", "centroid_z")

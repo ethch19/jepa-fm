@@ -7,7 +7,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from jepa_fm.data.lesions import load_lesion_table
-from jepa_fm.data.utils import PAIRS_KEY, read_schema_meta, record_plan_meta
+from jepa_fm.data.utils import PAIRS_KEY, read_schema_meta, record_batch_meta
 
 # fewest lesions worth a batch; below this the packing descent gives up
 MIN_SIZE = 4
@@ -93,7 +93,7 @@ def _batch_labels(similar: np.ndarray, batch: Sequence[int]) -> tuple[int, int]:
     return n_similar, len(upper[0]) - n_similar
 
 
-def _plan_frame(
+def _batch_frame(
     batches: list[list[int]],
     kinds: list[str] | None,
     similar: np.ndarray,
@@ -121,7 +121,7 @@ def build_batches(
     policy: str = "random",
     restarts: int = 4,
 ) -> pd.DataFrame:
-    """The plan: which lesions share a batch, and under `pure` which loss each carries"""
+    """Which lesions share a batch, and under `pure` which loss each carries"""
     if lesions_per_batch < 2:
         raise ValueError(
             f"lesions_per_batch must be 2 or more, got {lesions_per_batch}"
@@ -141,7 +141,7 @@ def build_batches(
             order[i * lesions_per_batch : (i + 1) * lesions_per_batch].tolist()
             for i in range(n_batches)
         ]
-        return _plan_frame(batches, None, similar)
+        return _batch_frame(batches, None, similar)
 
     if policy != "pure":
         raise ValueError(f"policy must be 'random' or 'pure', got {policy!r}")
@@ -153,17 +153,17 @@ def build_batches(
 
     size = lesions_per_batch
 
-    def pack_at(stride: int) -> tuple[list[list[int]], list[list[int]], int]:
-        # the target is re-derived at each stride: a smaller one fits more batches
-        want = (n_lesions // stride) // 2
-        mse, predicted = _pack(similar, stride, want, seed, restarts)
+    def pack_at() -> tuple[list[list[int]], list[list[int]], int]:
+        # the target is re-derived from `size`: a smaller batch fits more of them
+        want = (n_lesions // size) // 2
+        mse, predicted = _pack(similar, size, want, seed, restarts)
         return mse, predicted, want - min(len(mse), len(predicted))
 
-    mse, predicted, short = pack_at(size)
+    mse, predicted, short = pack_at()
     while short > 2 and size - 1 >= MIN_SIZE:
-        # a kind that is badly short is worth a smaller stride; 1-2 short is not
+        # a kind that is badly short is worth a smaller batch; 1-2 short is not
         size -= 1
-        mse, predicted, short = pack_at(size)
+        mse, predicted, short = pack_at()
     if short > 2:
         raise ValueError(
             f"pure packing came {short} batches short at every size from "
@@ -183,7 +183,7 @@ def build_batches(
         if i < len(predicted):
             batches.append(predicted[i])
             kinds.append("predicted")
-    return _plan_frame(batches, kinds, similar)
+    return _batch_frame(batches, kinds, similar)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -217,7 +217,7 @@ def main(argv: list[str] | None = None) -> None:
             f"{args.lesions.name} holds {len(uuids)}"
         )
 
-    plan = build_batches(
+    batches = build_batches(
         pairs,
         len(uuids),
         lesions_per_batch=args.lesions_per_batch,
@@ -225,22 +225,22 @@ def main(argv: list[str] | None = None) -> None:
         policy=args.policy,
         restarts=args.restarts,
     )
-    positions = plan["lesions"].map(lambda batch: [uuids[i] for i in batch])
-    plan = plan.assign(lesions=positions)
+    positions = batches["lesions"].map(lambda batch: [uuids[i] for i in batch])
+    batches = batches.assign(lesions=positions)
 
-    n_placed = int(plan["lesions"].map(len).sum())
-    print(f"{len(plan)} batches of {n_placed / len(plan):.1f} lesions")
+    n_placed = int(batches["lesions"].map(len).sum())
+    print(f"{len(batches)} batches of {n_placed / len(batches):.1f} lesions")
     print(
-        f"n_similar {plan['n_similar'].mean():.1f} / n_diff "
-        f"{plan['n_diff'].mean():.1f} per batch"
+        f"n_similar {batches['n_similar'].mean():.1f} / n_diff "
+        f"{batches['n_diff'].mean():.1f} per batch"
     )
     if args.policy == "pure":
-        print(plan["kind"].value_counts().to_string())
+        print(batches["kind"].value_counts().to_string())
     print(f"n_uncovered {len(uuids) - n_placed}")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    table = record_plan_meta(
-        plan,
+    table = record_batch_meta(
+        batches,
         policy=args.policy,
         min_delta_rms=meta["floor"],
         percentile=meta["percentile"],
@@ -248,12 +248,14 @@ def main(argv: list[str] | None = None) -> None:
         views=args.views,
         seed=args.seed,
         n_lesions=len(uuids),
-        n_similar=int(plan["n_similar"].sum()),
-        n_diff=int(plan["n_diff"].sum()),
+        n_similar=int(batches["n_similar"].sum()),
+        n_diff=int(batches["n_diff"].sum()),
         n_uncovered=len(uuids) - n_placed,
-        n_mse=int((plan["kind"] == "mse").sum()) if "kind" in plan else 0,
-        n_predicted=int((plan["kind"] == "predicted").sum()) if "kind" in plan else 0,
-        n_short=args.lesions_per_batch - int(plan["lesions"].map(len).max()),
+        n_mse=int((batches["kind"] == "mse").sum()) if "kind" in batches else 0,
+        n_predicted=int((batches["kind"] == "predicted").sum())
+        if "kind" in batches
+        else 0,
+        n_short=args.lesions_per_batch - int(batches["lesions"].map(len).max()),
     )
     pq.write_table(table, args.out, compression="zstd")
     print(f"wrote {args.out}")

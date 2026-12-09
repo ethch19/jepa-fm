@@ -21,15 +21,14 @@ def read_schema_meta(path: str | Path, key: bytes) -> dict:
     return json.loads(metadata[key])
 
 
-def record_plan_meta(plan: "pd.DataFrame", **params) -> "pa.Table":
-    """Attach the b"jepa_batches" metadata so training can check against its config"""
-    return pa.Table.from_pandas(plan, preserve_index=False).replace_schema_metadata(
-        {BATCHES_KEY: json.dumps({**params, "n_batches": len(plan)}).encode()}
+def record_batch_meta(batches: "pd.DataFrame", **params) -> "pa.Table":
+    return pa.Table.from_pandas(batches, preserve_index=False).replace_schema_metadata(
+        {BATCHES_KEY: json.dumps({**params, "n_batches": len(batches)}).encode()}
     )
 
 
-def read_plan_meta(plan_path: str | Path) -> dict:
-    return read_schema_meta(plan_path, BATCHES_KEY)
+def read_batch_meta(path: str | Path) -> dict:
+    return read_schema_meta(path, BATCHES_KEY)
 
 
 class SplitType(StrEnum):

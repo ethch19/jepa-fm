@@ -3,16 +3,19 @@ import json
 from pathlib import Path
 from typing import NamedTuple
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from jepa_fm.data.utils import (
+    FEATURES_KEY,
     LESION_KEY,
     PARQUET_META_KEY,
     SplitType,
     VoxelFormat,
     load_col_file,
+    read_batch_meta,
     read_schema_meta,
 )
 
@@ -180,3 +183,28 @@ def load_lesion_table(
         )
         for row in table.to_pylist()
     ]
+
+
+def load_features(path: str | Path) -> tuple[np.ndarray, list[str]]:
+    read_schema_meta(path, FEATURES_KEY)  # ValueError: not a features file
+    frame = pq.read_table(path).to_pandas()
+    if frame.columns[0] != "uuid":
+        raise ValueError(
+            f"{Path(path).name}: first column is {frame.columns[0]!r}, not 'uuid'"
+        )
+    return frame.drop(columns="uuid").to_numpy(np.float32), frame["uuid"].tolist()
+
+
+def load_batches(
+    path: str | Path, row_of: dict[str, int]
+) -> tuple[list[list[int]], list[str] | None, float]:
+    table = pq.read_table(path)
+    batches: list[list[int]] = []
+    for uuids in table["lesions"].to_pylist():
+        if missing := [uuid for uuid in uuids if uuid not in row_of]:
+            raise ValueError(
+                f"{Path(path).name}: batch uuid {missing[0]!r} has no lesion row"
+            )
+        batches.append([row_of[uuid] for uuid in uuids])
+    kinds = table["kind"].to_pylist() if "kind" in table.column_names else None
+    return batches, kinds, float(read_batch_meta(path)["min_delta_rms"])
