@@ -1,29 +1,26 @@
 from dataclasses import dataclass
-from jepa_fm.data.utils import PairOrder, PairType, VoxelFormat
-from typing import Literal, Any
+from jepa_fm.data.utils import VoxelFormat
+from typing import Any
 
 @dataclass
 class ModelConfig:
+    _target_: str
     in_chans: int
     drop_path_rate: float
     checkpoint_blocks: bool
 
 @dataclass
-class PairConfig:
-    path: str | None
-    mode: PairType
-    order: PairOrder
-
-@dataclass
 class DataConfig:
-    meta_path: str
+    lesions: str
+    features: str
     voxel_format: VoxelFormat
     crop_size: list[int]
     views: int
-    pairs: PairConfig | None
+    batches: str | None = None
 
 @dataclass
 class OptimConfig:
+    _target_: str
     lr: float
     weight_decay: float
 
@@ -34,12 +31,14 @@ class SchedulerConfig:
 
 @dataclass
 class ProjectorConfig:
+    _target_: str
     in_dim: int
     hidden_dim: int
     out_dim: int
 
 @dataclass
 class PredictorConfig:
+    _target_: str
     dim: int
     depth: int
     hidden_dim: int
@@ -77,7 +76,10 @@ class BaseLossTermConfig:
 
 @dataclass
 class LossConfig:
+    _target_: str
+    _recursive_: bool
     terms: dict[str, Any]
+    kinds: dict[str, list[str]] | None = None
 
 # @dataclass
 # class RankMeConfig:
@@ -97,10 +99,11 @@ class LossConfig:
 
 @dataclass
 class ProbeConfig:
-    spaces: list[Literal["enc", "proj"]]
+    _recursive_: bool
+    spaces: list[str] # enc, proj
     samples: int | None
     every_n_ckpt: int
-    group_by: Literal["dataset"] | None
+    group_by: str | None # null = all, dataset
     metrics: dict[str, Any]
 
 @dataclass

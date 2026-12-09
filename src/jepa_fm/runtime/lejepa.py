@@ -17,8 +17,8 @@ from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
 from jepa_fm.data.datasets import PretrainDataset
-from jepa_fm.data.samplers import PairPatchSampler
-from jepa_fm.data.utils import PairOrder, SplitType
+from jepa_fm.data.samplers import PreBatchSampler
+from jepa_fm.data.utils import check_batches_match_config, read_batch_meta
 from jepa_fm.models.utils import global_average_pooling
 from jepa_fm.models import ConvNeXt, Projector, ConditionedPredictor
 from jepa_fm.probe import EmbeddingMetric
@@ -31,18 +31,16 @@ AMP_DTYPE = torch.bfloat16
 
 def build_train_loader(data_config: rt_config.DataConfig, trainer_config: rt_config.TrainerConfig, loader_config: rt_config.LoaderConfig, seed: int) -> tuple[DataLoader, PretrainDataset]:
     """A batch is (B, V, D, H, W): B lesions, V random views of each."""
-    pairs = data_config.pairs
-    if pairs is None or pairs.path is None:
-        pairs = None
+    batches = data_config.batches
     dataset = PretrainDataset(
-        split=SplitType.TRAIN,
-        meta_dir=data_config.meta_path,
-        crop_size=tuple(data_config.crop_size),
+        data_config.lesions,
+        data_config.features,
+        tuple(data_config.crop_size),
         views=data_config.views,
         voxel_format=data_config.voxel_format,
-        **({"pairs": pairs.mode, "order": PairOrder(pairs.order)} if pairs else {}),
+        batch_path=batches,
     )
-    if not pairs:
+    if batches is None:
         if trainer_config.num_workers > 0:
             loader = DataLoader(
                 dataset,
@@ -64,12 +62,17 @@ def build_train_loader(data_config: rt_config.DataConfig, trainer_config: rt_con
                 pin_memory=loader_config.pin_memory,
             )
     else:
+        check_batches_match_config(
+            read_batch_meta(batches),
+            trainer_config.lesions_per_batch,
+            data_config.views,
+        )
+        assert dataset.batches is not None
+        sampler = PreBatchSampler(dataset.batches, dataset.kinds, seed=seed)
         if trainer_config.num_workers > 0:
             loader = DataLoader(
                 dataset,
-                batch_sampler=PairPatchSampler(
-                    len(dataset), trainer_config.lesions_per_batch, seed=seed
-                ),
+                batch_sampler=sampler,
                 num_workers=trainer_config.num_workers,
                 pin_memory=loader_config.pin_memory,
                 persistent_workers=loader_config.persistent_workers,
@@ -78,9 +81,7 @@ def build_train_loader(data_config: rt_config.DataConfig, trainer_config: rt_con
         else:
             loader = DataLoader(
                 dataset,
-                batch_sampler=PairPatchSampler(
-                    len(dataset), trainer_config.lesions_per_batch, seed=seed
-                ),
+                batch_sampler=sampler,
                 num_workers=0,
                 pin_memory=loader_config.pin_memory,
             )
@@ -89,8 +90,8 @@ def build_train_loader(data_config: rt_config.DataConfig, trainer_config: rt_con
 
 def build_probe_loader(data_config: rt_config.DataConfig, probe_config: rt_config.ProbeConfig, trainer_config: rt_config.TrainerConfig, loader_config: rt_config.LoaderConfig, seed: int) -> DataLoader:
     dataset = PretrainDataset(
-        SplitType.TRAIN,
-        data_config.meta_path,
+        data_config.lesions,
+        data_config.features,
         tuple(data_config.crop_size),
         views=1,
         inference=True,
@@ -146,6 +147,29 @@ def build_lr_scheduler(
     return torch.optim.lr_scheduler.LambdaLR(optimiser, factor)
 
 
+def check_batch_kinds(
+    loss_fn: CompositeLoss, dataset: PretrainDataset, batches: str | None
+) -> None:
+    if loss_fn.kinds is None:
+        return
+    if dataset.kinds is None:
+        where = (
+            "no batch file is configured (data.batches is unset)"
+            if batches is None
+            else f"{batches} has no 'kind' column"
+        )
+        raise ValueError(f"the loss gates terms by kind but {where}")
+    unknown = sorted(set(dataset.kinds) - set(loss_fn.kinds))
+    if unknown:
+        raise ValueError(
+            f"{batches} carries batch kinds the loss does not gate: {unknown}; "
+            f"kinds it knows: {sorted(loss_fn.kinds)}"
+        )
+    unused = sorted(set(loss_fn.kinds) - set(dataset.kinds))
+    if unused:
+        raise ValueError(f"{batches} has no {unused} batches but the loss gates on them")
+
+
 def train_step(
     net: torch.nn.Module,
     projector: torch.nn.Module,
@@ -159,6 +183,7 @@ def train_step(
     max_grad_norm: float | None = None,
     term_grad_norms: bool = False,
     step: int | None = None,
+    kind: str | None = None,
 ) -> dict[str, float]:
     with torch.autocast(
         imgs.device.type, dtype=amp_dtype, enabled=amp_dtype is not None
@@ -174,6 +199,7 @@ def train_step(
         predictor=predictor,
         projector=projector,
         pred_projector=pred_projector,
+        kind=kind,
         step=step,
     )
 
@@ -196,6 +222,8 @@ def train_step(
     one_dim_norms: list[torch.Tensor] = []
     for name, group in components.items():
         grads = [p for p in group if p.grad is not None]
+        if not grads:  # kind-gated step: this branch was unused, log nothing for it
+            continue
         # weights = [p for p in grads if p.ndim >= 2]
         component_norms[name] = (
             torch.nn.utils.clip_grad_norm_(
@@ -259,7 +287,6 @@ def _term_grad_norms(
 
 
 def flatten_config(tree: dict, prefix: str = "") -> dict[str, str | int | float | bool]:
-    """Convert config to flat structure scalars"""
     flat: dict[str, str | int | float | bool] = {}
     for key, value in tree.items():
         name = f"{prefix}{key}"
@@ -394,7 +421,7 @@ def build_predictor(
     cond_dim = 0 if features is None else features.shape[1]
     if cond_dim == 0:
         raise RuntimeError(
-            "no radiomics cache under data.meta_path: the predictor needs a "
+            "no feature cache under data.features: the predictor needs a "
             "*_radiomics.parquet (PARQUET_META_KEY in its schema) to build its "
             "conditioning input"
         )
@@ -443,8 +470,6 @@ def run_probe(
             scope = f"probe/{space}/{group}/" if qualify else "probe/"
             for name, metric in metrics.items():
                 scalars = metric(z[idx])
-                # a module that returns a value named after itself is a flat metric set,
-                # anything else is a family of sub-metrics under the module name
                 prefix = scope if name in scalars else f"{scope}{name}/"
                 values |= {f"{prefix}{key}": value for key, value in scalars.items()}
 
@@ -499,6 +524,7 @@ def main(cfg: DictConfig) -> None:
         raise ValueError("term_grad_norms requires torch_compile=false")
     net = (cast(ConvNeXt, torch.compile(net)) if typed_cfg.trainer.torch_compile else net)
     loss_fn: CompositeLoss = instantiate(typed_cfg.loss).to(device)
+    check_batch_kinds(loss_fn, train_dataset, typed_cfg.data.batches)
     params = [*net.parameters(), *projector.parameters(), *pred_projector.parameters()]
     if predictor is not None:
         params += [*predictor.parameters()]
@@ -552,13 +578,14 @@ def main(cfg: DictConfig) -> None:
             pred_projector.train()
             if predictor is not None:
                 predictor.train()
-            if isinstance(train_loader.batch_sampler, PairPatchSampler):
-                train_loader.batch_sampler.set_epoch(epoch)
+            sampler = train_loader.batch_sampler
+            if isinstance(sampler, PreBatchSampler):
+                sampler.set_epoch(epoch)
             progress = tqdm(
                 train_loader, desc=f"epoch {epoch}", unit="batch", leave=False
             )
 
-            for imgs, _, _, features, *_ in progress:
+            for i, (imgs, _, _, features) in enumerate(progress):
                 metrics = train_step(
                     net,
                     projector,
@@ -570,6 +597,10 @@ def main(cfg: DictConfig) -> None:
                     features.to(device, non_blocking=True),
                     amp_dtype,
                     cfg.trainer.max_grad_norm,
+                    # set_epoch permutes the batch order, so the loop index is not a row
+                    kind=sampler.kind_at(i)
+                    if isinstance(sampler, PreBatchSampler)
+                    else None,
                     term_grad_norms=cfg.trainer.term_grad_norms
                     and (step + 1) % cfg.trainer.log_every == 0,
                     step=step,

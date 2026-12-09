@@ -33,6 +33,12 @@ class CompositeLoss(nn.Module):
         super().__init__()
         self.terms = nn.ModuleDict(terms)
         self.kinds = kinds
+        if kinds is not None:
+            named = {name for names in kinds.values() for name in names}
+            if unknown := named - set(self.terms):
+                raise ValueError(f"kinds name unknown terms: {sorted(unknown)}")
+            if unused := set(self.terms) - named:
+                raise ValueError(f"no kind runs these terms: {sorted(unused)}")
 
     def forward(
         self, z: torch.Tensor, *, kind: str | None = None, step: int | None = None, **ctx

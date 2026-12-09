@@ -11,14 +11,12 @@ model:
   checkpoint_blocks: true 
 
 data:
-  meta_path: /home/ethch/jepa-fm/data # directory containing parquet/csv files
-  voxel_format: reversed
-  crop_size: [96, 96, 96]
+  lesions: /home/ethch/jepa-fm/data/train_lesions.parquet
+  features: /home/ethch/jepa-fm/data/train_features.parquet
+  batches: /home/ethch/jepa-fm/data/batches_random.parquet
+  voxel_format: REVERSED
+  crop_size: [64, 64, 64]
   views: 3
-  pairs:
-    path: null
-    mode: diff_lesion # all, same_lesion, diff_lesion
-    order: combination # combination, permutation
 
 optim:
   _target_: torch.optim.AdamW
@@ -56,7 +54,7 @@ loss:
       order: permutation # combination, permutation
     sigreg: # applies to all
       _target_: jepa_fm.losses.SIGReg
-      weight: 0.46
+      weight: 0.1
       knots: 17
       num_proj: 1024
 
@@ -80,7 +78,7 @@ probe:
       dead_std: 1.0e-3
 
 trainer:
-  lesions_per_batch: 10
+  lesions_per_batch: 14
   num_workers: 8
   epochs: 100
   log_every: 50 # step

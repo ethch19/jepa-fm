@@ -12,6 +12,8 @@ class PreBatchSampler(Sampler[list[int]]):
         self.kinds = kinds
         self.seed = seed
         self.epoch = 0
+        self._cached_epoch: int | None = None
+        self._cached_order: list[int] = []
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
@@ -28,10 +30,19 @@ class PreBatchSampler(Sampler[list[int]]):
         return None if self.kinds is None else self.kinds[self._order()[position]]
 
     def _order(self) -> list[int]:
-        if self.epoch == 0:
-            return list(range(len(self.batches)))
-        generator = torch.Generator().manual_seed(self.seed * 100003 + self.epoch)
-        return torch.randperm(len(self.batches), generator=generator).tolist()
+        """Cached per epoch: `kind_at` asks every step, `__iter__` once per epoch"""
+        if self._cached_epoch != self.epoch:
+            if self.epoch == 0:
+                self._cached_order = list(range(len(self.batches)))
+            else:
+                generator = torch.Generator().manual_seed(
+                    self.seed * 100003 + self.epoch
+                )
+                self._cached_order = torch.randperm(
+                    len(self.batches), generator=generator
+                ).tolist()
+            self._cached_epoch = self.epoch
+        return self._cached_order
 
     def __iter__(self):
         for row in self._order():

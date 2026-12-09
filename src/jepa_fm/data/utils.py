@@ -31,6 +31,20 @@ def read_batch_meta(path: str | Path) -> dict:
     return read_schema_meta(path, BATCHES_KEY)
 
 
+def check_batches_match_config(
+    batches_meta: dict, lesions_per_batch: int, views: int
+) -> None:
+    """A batch list built at another size or view count, or one that never
+    recorded either, must not be trainable"""
+    configured = {"lesions_per_batch": lesions_per_batch, "views": views}
+    for key, value in configured.items():
+        if (stored := batches_meta.get(key)) != value:
+            raise ValueError(
+                f"batches were built with {key}={stored}, "
+                f"the config has {key}={value}"
+            )
+
+
 class SplitType(StrEnum):
     TRAIN = auto()
     VAL = auto()

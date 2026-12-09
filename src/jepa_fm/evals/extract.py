@@ -23,7 +23,7 @@ from jepa_fm.data.downstream import (
     validate_endpoint,
 )
 from jepa_fm.models.utils import global_average_pooling
-from jepa_fm.pretraining.lejepa import AMP_DTYPE, git_sha, mirror_mlflow_env
+from jepa_fm.runtime.lejepa import AMP_DTYPE, git_sha, mirror_mlflow_env
 
 REPO = Path(__file__).parents[3]
 
