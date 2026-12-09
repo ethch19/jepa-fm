@@ -109,7 +109,6 @@ def _batch_frame(
     )
     if kinds is not None:
         frame["kind"] = pd.Categorical(kinds, categories=["mse", "predicted"])
-        frame["purity"] = np.float32(1.0)
     return frame
 
 
@@ -121,7 +120,12 @@ def build_batches(
     policy: str = "random",
     restarts: int = 4,
 ) -> pd.DataFrame:
-    """Which lesions share a batch, and under `pure` which loss each carries"""
+    """Which lesions share a batch, and each batch's kind under `pure`/`interleave`
+
+    `interleave` makes `kind` a property of the batch's pair set: every lesion is served
+    once alone (`mse`, only within-lesion pairs exist) and once inside its group of
+    `lesions_per_batch` (`predicted`, only cross-lesion pairs exist).
+    """
     if lesions_per_batch < 2:
         raise ValueError(
             f"lesions_per_batch must be 2 or more, got {lesions_per_batch}"
@@ -143,8 +147,24 @@ def build_batches(
         ]
         return _batch_frame(batches, None, similar)
 
+    if policy == "interleave":
+        rng = np.random.default_rng(seed)
+        order = rng.permutation(n_lesions).tolist()
+        batches, kinds = [], []
+        for start in range(0, n_lesions, lesions_per_batch):
+            group = order[start : start + lesions_per_batch]
+            for lesion in group:
+                batches.append([lesion])  # alone: only same-lesion pairs exist
+                kinds.append("mse")
+            if len(group) > 1:
+                batches.append(group)  # together: only cross-lesion pairs exist
+                kinds.append("predicted")
+        return _batch_frame(batches, kinds, similar)
+
     if policy != "pure":
-        raise ValueError(f"policy must be 'random' or 'pure', got {policy!r}")
+        raise ValueError(
+            f"policy must be 'random', 'pure' or 'interleave', got {policy!r}"
+        )
     if not similar.any():
         raise ValueError(
             "no similar pair exists, so no mse batch can be packed: the class column "
@@ -183,7 +203,9 @@ def build_batches(
         if i < len(predicted):
             batches.append(predicted[i])
             kinds.append("predicted")
-    return _batch_frame(batches, kinds, similar)
+    frame = _batch_frame(batches, kinds, similar)
+    frame["purity"] = np.float32(1.0)  # every pair in a pure batch carries its kind
+    return frame
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -194,7 +216,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lesions-per-batch", type=int, default=14)
     parser.add_argument("--views", type=int, default=3)
     parser.add_argument("--seed", type=int, default=123)
-    parser.add_argument("--policy", choices=["random", "pure"], default="random")
+    parser.add_argument(
+        "--policy", choices=["random", "pure", "interleave"], default="random"
+    )
     parser.add_argument("--restarts", type=int, default=4)
     return parser.parse_args(argv)
 
@@ -229,14 +253,15 @@ def main(argv: list[str] | None = None) -> None:
     batches = batches.assign(lesions=positions)
 
     n_placed = int(batches["lesions"].map(len).sum())
-    print(f"{len(batches)} batches of {n_placed / len(batches):.1f} lesions")
+    covered = {lesion for batch in batches["lesions"] for lesion in batch}
+    print(f"{len(batches)} batches of {n_placed / len(batches):.1f} lesion placements")
     print(
         f"n_similar {batches['n_similar'].mean():.1f} / n_diff "
         f"{batches['n_diff'].mean():.1f} per batch"
     )
-    if args.policy == "pure":
+    if "kind" in batches:
         print(batches["kind"].value_counts().to_string())
-    print(f"n_uncovered {len(uuids) - n_placed}")
+    print(f"n_uncovered {len(uuids) - len(covered)}")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     table = record_batch_meta(
@@ -250,7 +275,7 @@ def main(argv: list[str] | None = None) -> None:
         n_lesions=len(uuids),
         n_similar=int(batches["n_similar"].sum()),
         n_diff=int(batches["n_diff"].sum()),
-        n_uncovered=len(uuids) - n_placed,
+        n_uncovered=len(uuids) - len(covered),
         n_mse=int((batches["kind"] == "mse").sum()) if "kind" in batches else 0,
         n_predicted=int((batches["kind"] == "predicted").sum())
         if "kind" in batches
