@@ -1,10 +1,14 @@
+import contextlib
+import io
 import re
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+import numpy as np
 import pandas as pd
+from neuroCombat import neuroCombat
 
 MASK_OF_SUFFIX: dict[str, str] = {"1": "tumour", "2": "parenchymal", "3": "annular"}
 
@@ -106,3 +110,58 @@ def resolve(
         skipped_by_mask=[request for request in requests if request.mask != mask],
         checked=len(requested),
     )
+
+
+def anova_r2(features: np.ndarray, batch: np.ndarray) -> np.ndarray:
+    grand = features.mean(axis=0)
+    between = np.zeros(features.shape[1])
+    for cohort in np.unique(batch):
+        rows = batch == cohort
+        between += rows.sum() * (features[rows].mean(axis=0) - grand) ** 2
+    total = ((features - grand) ** 2).sum(axis=0)
+    return np.divide(between, total, out=np.zeros_like(between), where=total > 0)
+
+
+def harmonise(
+    features: np.ndarray, batch: np.ndarray
+) -> tuple[np.ndarray, list[dict[str, int | str]], np.ndarray]:
+    cohorts, counts = np.unique(batch, return_counts=True)
+    short = [
+        f"cohort {cohort!r} has {count} lesion(s)"
+        for cohort, count in zip(cohorts, counts)
+        if count < 2
+    ]
+    if short:
+        raise SystemExit(f"{'; '.join(short)}; ComBat needs at least 2")
+
+    dropped: list[dict[str, int | str]] = []
+    mad = np.median(np.abs(features - np.median(features, axis=0)), axis=0)
+    keep = mad != 0
+    if not keep.all():
+        dropped.append(
+            {"stage": "constant", "removed": int((~keep).sum()), "remaining": int(keep.sum())}
+        )
+        features = features[:, keep]
+
+    before = anova_r2(features, batch)
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        harmonised = np.asarray(
+            neuroCombat(
+                dat=features.T,
+                covars=pd.DataFrame({"dataset": batch}),
+                batch_col="dataset",
+                eb=True,
+            )["data"]
+        ).T
+
+    offending = np.flatnonzero(~np.isfinite(harmonised).all(axis=0)).tolist()
+    if offending:
+        raise SystemExit(f"harmonise produced non-finite values for features {offending}")
+
+    after = anova_r2(harmonised, batch)
+    print(
+        f"combat: anova R² median {np.median(before):.2f} -> {np.median(after):.2f}, "
+        f"max {before.max():.2f} -> {after.max():.2f}"
+    )
+    return harmonised, dropped, keep
