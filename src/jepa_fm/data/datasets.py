@@ -4,7 +4,7 @@ import torch
 from torch.utils.data import Dataset
 from torchvision.transforms import v2
 from monai.transforms.intensity.array import RandGaussianSmooth, RandHistogramShift, ThresholdIntensity, NormalizeIntensity
-from monai.transforms.spatial.array import RandAxisFlip
+from monai.transforms.spatial.array import RandAxisFlip, RandRotate90
 
 from jepa_fm.data.lesions import load_batches, load_features, load_lesion_table
 from jepa_fm.data.utils import (
@@ -24,8 +24,8 @@ class PretrainDataset(Dataset):
             [
                 RandomZoom(size=crop_size, scale=(0.6, 1)),
                 RandAxisFlip(prob=0.5),
-                RandHistogramShift(prob=0.5),
-                RandGaussianSmooth(prob=0.5),
+                # RandHistogramShift(prob=0.5),
+                # RandGaussianSmooth(prob=0.5),
                 ThresholdIntensity(threshold=-1024, cval=-1024),
                 NormalizeIntensity(subtrahend=torch.tensor(-1024.0), divisor=torch.tensor(3072.0)),
             ]
