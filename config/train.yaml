@@ -60,7 +60,7 @@ loss:
 
 probe:
   _recursive_: true
-  spaces: [enc] # enc, proj
+  spaces: [enc, proj, pred_proj] # enc, proj, pred_proj
   samples: 1024
   every_n_ckpt: 1
   group_by: null # null = all, dataset

@@ -23,7 +23,7 @@ from jepa_fm.models.utils import global_average_pooling
 from jepa_fm.models import ConvNeXt, Projector, ConditionedPredictor
 from jepa_fm.probe import EmbeddingMetric
 from jepa_fm.probe.extract import extract_embeddings, group_rows
-from jepa_fm.utils import MetricLog, log_metric_figures, system_metrics
+from jepa_fm.utils import MetricLog, log_metric_figures, mean_metrics, system_metrics
 from jepa_fm.losses import CompositeLoss, LossTerm
 import jepa_fm.runtime.config as rt_config
 
@@ -444,6 +444,8 @@ def build_optimiser(
 def run_probe(
     net: ConvNeXt,
     projector: Projector,
+    pred_projector: Projector,
+    predictor: ConditionedPredictor | None,
     metrics: dict[str, EmbeddingMetric],
     loader: DataLoader,
     cfg: DictConfig,
@@ -452,7 +454,7 @@ def run_probe(
     epoch_log: MetricLog,
 ) -> None:
     embeddings, labels = extract_embeddings(
-        unwrap(net), projector, loader, cfg.probe.spaces, device, AMP_DTYPE
+        unwrap(net), projector, pred_projector, predictor, loader, cfg.probe.spaces, device, AMP_DTYPE
     )
     values: dict[str, float] = {}
     groups = group_rows(labels, cfg.probe.group_by)
@@ -574,8 +576,9 @@ def main(cfg: DictConfig) -> None:
         n_ckpt = 0
         saved: list[Path] = []
         metrics_log = MetricLog(flush_every=1)
-        epoch_log = MetricLog()
+        epoch_log = MetricLog(flush_every=1)
         for epoch in range(start_epoch, cfg.trainer.epochs):
+            epoch_samples: list[dict[str, float]] = []
             net.train()
             projector.train()
             pred_projector.train()
@@ -620,15 +623,32 @@ def main(cfg: DictConfig) -> None:
 
                 if step % cfg.trainer.log_every == 0:
                     batches = len(train_loader)
-                    metrics_log.log(
+                    step_metrics = (
                         {f"train/{name}": value for name, value in metrics.items()}
                         | {
                             "train/lr": scheduler.get_last_lr()[0],
                             "train/epoch": epoch + (step - 1) % batches / batches,
                         }
-                        | system_metrics(device),
-                        step=step,
+                        | system_metrics(device)
                     )
+                    metrics_log.log(step_metrics, step=step)
+                    epoch_samples.append(
+                        {
+                            key: value
+                            for key, value in step_metrics.items()
+                            if key.startswith("train/") and key != "train/epoch"
+                        }
+                    )
+
+            # the epoch series only exists because mlflow charts use step as x-axis
+            if epoch_samples:
+                epoch_log.log(
+                    {
+                        f"epoch/{key}": value
+                        for key, value in mean_metrics(epoch_samples).items()
+                    },
+                    step=epoch,
+                )
 
             is_last = epoch == cfg.trainer.epochs - 1
             if is_last or (epoch + 1) % cfg.trainer.ckpt_interval == 0:
@@ -650,6 +670,8 @@ def main(cfg: DictConfig) -> None:
                     run_probe(
                         net,
                         projector,
+                        pred_projector,
+                        predictor,
                         probe_metrics,
                         probe_loader,
                         cfg,
@@ -662,7 +684,10 @@ def main(cfg: DictConfig) -> None:
         metrics_log.flush()
         epoch_log.flush()
         try:
-            log_metric_figures({**metrics_log.history, **epoch_log.history})
+            log_metric_figures(
+                {**metrics_log.history, **epoch_log.history},
+                {key.partition("/")[0]: "epoch" for key in epoch_log.history}, # metrics_log in steps
+            )
         except Exception as exc:
             print(f"metric figures failed: {exc}")
 

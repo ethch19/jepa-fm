@@ -1,5 +1,6 @@
 import functools
 import math
+from collections.abc import Sequence
 
 import mlflow
 import psutil
@@ -15,7 +16,7 @@ class MetricLog:
         self.history: dict[str, dict[int, float]] = {}
 
     def log(self, metrics: dict[str, float], step: int) -> None:
-        self.pending[step] = metrics
+        self.pending.setdefault(step, {}).update(metrics)
         for key, value in metrics.items():
             self.history.setdefault(key, {})[step] = value
         if len(self.pending) > self.max_pending:  # mlflow server is down
@@ -34,6 +35,17 @@ class MetricLog:
             print(f"mlflow flush failed, {len(self.pending)} points kept: {exc}")
             return
         self.pending.clear()
+
+
+def mean_metrics(samples: Sequence[dict[str, float]]) -> dict[str, float]:
+    """Per-key mean, each key divided by the samples that actually hold it."""
+    if not samples:
+        return {}
+    values: dict[str, list[float]] = {}
+    for sample in samples:
+        for key, value in sample.items():
+            values.setdefault(key, []).append(value)
+    return {key: sum(points) / len(points) for key, points in values.items()}
 
 
 @functools.lru_cache(maxsize=1)
@@ -84,7 +96,9 @@ def system_metrics(device: torch.device) -> dict[str, float]:
     return values
 
 
-def log_metric_figures(history: dict[str, dict[int, float]]) -> list[str]:
+def log_metric_figures(
+    history: dict[str, dict[int, float]], xlabels: dict[str, str] | None = None
+) -> list[str]:
     try:
         import matplotlib
 
@@ -107,6 +121,7 @@ def log_metric_figures(history: dict[str, dict[int, float]]) -> list[str]:
             steps = sorted(points)
             ax.plot(steps, [points[step] for step in steps], linewidth=1.4)
             ax.set_title(name, fontsize=9)
+            ax.set_xlabel((xlabels or {}).get(group, "step"), fontsize=8)
             ax.tick_params(labelsize=7)
             ax.grid(alpha=0.3)
         for ax in list(axes.flat)[len(series) :]:

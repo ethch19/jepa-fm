@@ -4,13 +4,16 @@ import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
 
+from jepa_fm.models import ConditionedPredictor, Projector
 from jepa_fm.models.utils import global_average_pooling
 
 
 @torch.no_grad()
 def extract_embeddings(
     net: torch.nn.Module,
-    projector: torch.nn.Module,
+    projector: Projector,
+    pred_projector: Projector,
+    predictor: ConditionedPredictor | None,
     loader: DataLoader,
     spaces: Sequence[str],
     device: torch.device,
@@ -18,6 +21,9 @@ def extract_embeddings(
 ) -> tuple[dict[str, Tensor], list[str]]:
     net.eval()
     projector.eval()
+    pred_projector.eval()
+    if predictor is not None:
+        predictor.eval()
     latents: list[Tensor] = []
     labels: list[str] = []
     for imgs, _, dataset, _ in loader:
@@ -28,14 +34,27 @@ def extract_embeddings(
         labels.extend(dataset)
 
     z = torch.cat(latents).float().cpu()
+    z_device = z.to(device)
     matrices = {"enc": z}
-    if "proj" in spaces:
-        matrices["proj"] = projector(z.to(device)).float().cpu()
+    if "proj" in spaces or "pred_proj" in spaces:
+        proj = projector(z_device)
+        matrices["proj"] = proj.float().cpu()
+        if "pred_proj" in spaces:
+            if predictor is None:
+                raise ValueError(
+                    "pred_proj needs a predictor: set `predictor` in the config"
+                )
+            cond_dim = next(predictor.cond_enc.parameters()).shape[1]
+            cond = torch.zeros(z.shape[0], cond_dim, device=device)
+            matrices["pred_proj"] = pred_projector(
+                predictor(proj, cond)
+            ).float().cpu()
 
     unknown = set(spaces) - set(matrices)
     if unknown:
         raise ValueError(
-            f"unknown probe space(s) {sorted(unknown)}; use 'enc' and/or 'proj'"
+            f"unknown probe space(s) {sorted(unknown)}; "
+            "use 'enc', 'proj' and/or 'pred_proj'"
         )
     return {space: matrices[space] for space in spaces}, labels
 
