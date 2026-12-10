@@ -195,15 +195,14 @@ def rcv(features: np.ndarray) -> np.ndarray:
     return np.asarray(scores, dtype=float)
 
 
-def dedup_by_correlation(
-    features: np.ndarray, order: Sequence[int], max_abs_rho: float
-) -> list[int]:
-    matrix = pd.DataFrame(features).corr(method="spearman").abs().to_numpy()
-    kept: list[int] = []
-    for idx in order:
-        if matrix[idx, kept].max(initial=0.0) <= max_abs_rho:
-            kept.append(int(idx))
-    return kept
+def rm_correlated_features(features: np.ndarray, max_abs_rho: float) -> list[int]:
+    matrix = np.nan_to_num(np.abs(pd.DataFrame(features).corr(method="pearson").to_numpy()))
+    if matrix.size == 0:
+        return []
+    mean_abs = matrix.mean(axis=0)
+    rows, cols = np.nonzero(np.triu(matrix > max_abs_rho, k=1))
+    delete = np.where(mean_abs[cols] > mean_abs[rows], cols, rows)
+    return sorted(set(range(matrix.shape[1])) - set(delete.tolist()))
 
 
 def _rank(scores: np.ndarray, n: int) -> np.ndarray:
@@ -211,8 +210,8 @@ def _rank(scores: np.ndarray, n: int) -> np.ndarray:
 
 
 def heterogeneity(
-    features: np.ndarray, batch: np.ndarray, n: int, max_abs_rho: float
-) -> tuple[list[int], list[dict], list[float]]:
+    features: np.ndarray, batch: np.ndarray, n: int
+) -> tuple[list[int], np.ndarray, list[dict], list[float]]:
     mask = zero_mad_features(features, batch)
     survivors = np.flatnonzero(mask)
     dropped: list[dict] = []
@@ -227,16 +226,12 @@ def heterogeneity(
 
     scores = rcv(harmonised)
     ranked = _rank(scores, n)
-    chosen = [int(survivors[index]) for index in ranked]
-
-    unique = dedup_by_correlation(harmonised[:, ranked], range(len(chosen)), max_abs_rho)
-    kept = [chosen[position] for position in unique]
-    if len(kept) < len(chosen):
-        dropped.append(
-            {"stage": "correlated", "removed": len(chosen) - len(kept), "remaining": len(kept)}
-        )
-
-    return kept, dropped, scores.tolist()
+    return (
+        [int(survivors[index]) for index in ranked],
+        harmonised[:, ranked],
+        dropped,
+        scores.tolist(),
+    )
 
 
 def _parse_step(spec: str) -> tuple[str, Path | None, int | None]:
@@ -273,7 +268,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--step", action="append", required=True,
                         help=f"repeatable; one of {_STEP_FORMS}")
     parser.add_argument("--n-features", type=int, default=15)
-    parser.add_argument("--max-abs-rho", type=float, default=0.90)
+    parser.add_argument("--max-abs-rho", type=float, default=0.99)
     parser.add_argument("--min-features", type=int, default=10)
     args = parser.parse_args(argv)
     if args.n_features < 1:
@@ -341,10 +336,8 @@ def main(argv: list[str] | None = None) -> None:
             features, dropped, combat_keep = harmonise(features, batch)
             columns = [column for column, kept in zip(columns, combat_keep) if kept]
         else:
-            kept, dropped, _ = heterogeneity(
-                features, batch, args.n_features, args.max_abs_rho
-            )
-            features = features[:, kept]
+            kept, harmonised, dropped, _ = heterogeneity(features, batch, args.n_features)
+            features = harmonised
             columns = [columns[index] for index in kept]
         stages.append(
             {
@@ -354,6 +347,14 @@ def main(argv: list[str] | None = None) -> None:
                 "dropped": dropped,
             }
         )
+
+    kept = rm_correlated_features(features, args.max_abs_rho)
+    if len(kept) < len(columns):
+        stages.append(
+            {"stage": "correlated", "removed": len(columns) - len(kept), "remaining": len(kept)}
+        )
+        features = features[:, kept]
+        columns = [columns[index] for index in kept]
 
     if len(columns) < args.min_features:
         raise SystemExit(
