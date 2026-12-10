@@ -538,7 +538,10 @@ def main(cfg: DictConfig) -> None:
     )
     mirror_mlflow_env()
     mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "mlruns"))
-    mlflow.set_experiment(os.environ.get("MLFLOW_EXPERIMENT_NAME", "jepa-fm-pretrain"))
+    mlflow.set_experiment(
+        typed_cfg.experiment
+        or os.environ.get("MLFLOW_EXPERIMENT_NAME", "jepa-fm-pretrain")
+    )
 
     with mlflow.start_run(run_name=typed_cfg.run_name) as run:
         run_ckpt_dir = checkpoint_dir(typed_cfg.run_name, run.info.run_id)

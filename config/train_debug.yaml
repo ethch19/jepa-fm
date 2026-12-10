@@ -5,6 +5,7 @@ defaults:
 
 run_name: lejepa
 seed: 123
+experiment: jepa-fm-debug
 
 model:
   drop_path_rate: 0.05 # ramped linearly from 0 to specified rate, runs every forward pass
@@ -12,10 +13,10 @@ model:
 
 data:
   lesions: /home/ethch/jepa-fm/data/train_lesions.parquet
-  features: /home/ethch/jepa-fm/data/train_features.parquet
-  batches: /home/ethch/jepa-fm/data/batches_pure.parquet
+  features: /home/ethch/jepa-fm/data/heterogeneity_filtered/train_features.parquet
+  batches: /home/ethch/jepa-fm/data/debug_batches/batches_l30.parquet
   voxel_format: REVERSED
-  crop_size: [64, 64, 64]
+  crop_size: [32, 32, 32]
   views: 3
 
 optim:
@@ -29,7 +30,7 @@ scheduler:
 
 projector: # used only to compute loss terms
   _target_: jepa_fm.models.projector.Projector
-  in_dim: 2816
+  in_dim: 768
   hidden_dim: 2048
   out_dim: 768
 
@@ -43,9 +44,6 @@ predictor:
 loss:
   _target_: jepa_fm.losses.CompositeLoss
   _recursive_: true
-  kinds:
-    mse: [mse, sigreg]
-    predicted: [predicted_mse, sigreg]
   terms:
     mse:
       _target_: jepa_fm.losses.LatentMSE

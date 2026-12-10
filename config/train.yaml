@@ -16,7 +16,7 @@ data:
   batches: /home/ethch/jepa-fm/data/batches_random.parquet
   voxel_format: REVERSED
   crop_size: [64, 64, 64]
-  views: 3
+  views: 2
 
 optim:
   _target_: torch.optim.AdamW
@@ -54,7 +54,7 @@ loss:
       order: permutation # combination, permutation
     sigreg: # applies to all
       _target_: jepa_fm.losses.SIGReg
-      weight: 0.1
+      weight: 0.15
       knots: 17
       num_proj: 1024
 
