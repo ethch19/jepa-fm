@@ -4,6 +4,10 @@ from jepa_fm.losses.composite import LossTerm
 
 
 class SIGReg(LossTerm):
+    t: torch.Tensor
+    phi: torch.Tensor
+    weights: torch.Tensor
+
     def __init__(
         self,
         knots: int = 17,
@@ -24,10 +28,7 @@ class SIGReg(LossTerm):
         self.register_buffer("weights", weights * window)
 
     def forward(self, z: torch.Tensor, **ctx) -> torch.Tensor:
-        """(B, V, C) -> scalar: one empirical CF per view, averaged over the V views.
-
-        A view with a different marginal cannot hide inside a mixture of views.
-        """
+        """(B, V, C) -> scalar: one empirical CF per view, averaged over the V views"""
         proj = z.transpose(0, 1).float()  # (V, B, C), fp32
         a = torch.randn(
             proj.size(-1), self.num_proj, device=proj.device, dtype=proj.dtype

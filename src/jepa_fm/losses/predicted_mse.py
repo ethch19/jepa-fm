@@ -25,7 +25,7 @@ class PredictedMSE(LossTerm):
         *,
         latents: torch.Tensor,
         features: torch.Tensor,
-        predictor: torch.nn.Module,
+        predictor: torch.nn.Module | None,
         pred_projector: torch.nn.Module,
         **ctx,
     ) -> torch.Tensor:
