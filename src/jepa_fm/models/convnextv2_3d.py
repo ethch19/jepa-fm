@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
-from timm.models.layers import trunc_normal_, DropPath
+from timm.layers.drop import DropPath
+from timm.layers.weight_init import trunc_normal_
 from torch.utils.checkpoint import checkpoint
 
 from .utils import GRN3D, LayerNorm3D
@@ -65,6 +66,7 @@ class ConvNeXtV2_3D(nn.Module):
         kernel_sizes=[3, 5, 5, 3],
         drop_path_rate=0.0,
         checkpoint_blocks=False,
+        **kwargs,
     ):
         super().__init__()
         self.depths = depths
@@ -106,12 +108,14 @@ class ConvNeXtV2_3D(nn.Module):
     def _init_weights(self, m):
         if isinstance(m, (nn.Conv3d, nn.Linear)):
             trunc_normal_(m.weight, std=0.02)
-            nn.init.constant_(m.bias, 0)
+            bias = m.bias
+            if bias is not None:
+                nn.init.constant_(bias, 0)
 
     def forward(self, x):
         for i in range(4):
             x = self.downsample_layers[i](x)
-            for block in self.stages[i]:
+            for block in self.stages[i].children():
                 x = (
                     checkpoint(block, x, use_reentrant=False)
                     if self.checkpoint_blocks

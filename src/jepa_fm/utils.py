@@ -77,6 +77,10 @@ def system_metrics(device: torch.device) -> dict[str, float]:
     values[f"system/gpu_{index}_peak_reserved_gigabytes"] = (
         torch.cuda.max_memory_reserved(device) / 1e9
     )
+    # high-water mark since process start, not since the last log
+    values[f"system/gpu_{index}_peak_allocated_gigabytes"] = (
+        torch.cuda.max_memory_allocated(device) / 1e9
+    )
     handle = _nvml(index)
     if handle is None:
         return values

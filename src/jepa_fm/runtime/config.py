@@ -8,6 +8,16 @@ class ModelConfig:
     in_chans: int
     drop_path_rate: float
     checkpoint_blocks: bool
+    # ==== fine-tune only ====
+    checkpoint: str | None = None
+    backbone: Any = None 
+    method: str = "stage" # `full` or `stage` for fine-tune method
+    unfreeze: str | None = "layer4.2" # specific stage to fine-tune
+    checkpoint_prefix: str | None = None # state-dict key prefix. set to None = auto-detect
+    feature_dim: int | None = None # width the head consumes
+    head: str = "none" # none, linear, mlp
+    head_activation: str = "none" # only if head = mlp. set to none or gelu
+    reinit_blocks: int = 0 # stage method: re-init the last N blocks
 
 @dataclass
 class DataConfig:
@@ -23,6 +33,7 @@ class OptimConfig:
     _target_: str
     lr: float
     weight_decay: float
+    lr_pretrained: float | None = None 
 
 @dataclass
 class SchedulerConfig:
@@ -118,6 +129,7 @@ class TrainerConfig:
     ckpt_interval: int # epochs
     keep_last: int # number of ckpts to keep
     resume_from: str | None # path to ckpt to continue from
+    freeze_encoder_epochs: int = 0
 
 @dataclass
 class LoaderConfig:

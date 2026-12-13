@@ -429,10 +429,16 @@ def build_predictor(
 
 
 def build_optimiser(
-    optim_cfg: rt_config.OptimConfig, params: list[torch.nn.Parameter]
+    optim_cfg: rt_config.OptimConfig,
+    params: list[torch.nn.Parameter],
+    net: torch.nn.Module | None = None,
 ) -> torch.optim.Optimizer:
+    if (hook := getattr(net, "build_optimiser", None)) is not None:
+        return cast(torch.optim.Optimizer, hook(optim_cfg, params))
+    flat = cast(dict[str, Any], OmegaConf.to_container(OmegaConf.structured(optim_cfg), resolve=True))
+    args = {k: v for k, v in flat.items() if v is not None}
     return instantiate(
-        optim_cfg,
+        args,
         _convert_="all",
         params=[
             {"params": [p for p in params if p.dim() >= 2]},
@@ -530,7 +536,7 @@ def main(cfg: DictConfig) -> None:
     params = [*net.parameters(), *projector.parameters(), *pred_projector.parameters()]
     if predictor is not None:
         params += [*predictor.parameters()]
-    optimiser = build_optimiser(typed_cfg.optim, params)
+    optimiser = build_optimiser(typed_cfg.optim, params, net=unwrap(net))
     probe_metrics = instantiate(typed_cfg.probe.metrics)
     scheduler = build_lr_scheduler(
         optimiser,
@@ -577,8 +583,18 @@ def main(cfg: DictConfig) -> None:
         saved: list[Path] = []
         metrics_log = MetricLog(flush_every=1)
         epoch_log = MetricLog(flush_every=1)
+        if device.type == "cuda":
+            # the peaks then cover the training loop alone: building the encoder loads a
+            # second copy of the checkpoint, which would otherwise set the high-water mark
+            torch.cuda.reset_peak_memory_stats(device)
         for epoch in range(start_epoch, cfg.trainer.epochs):
             epoch_samples: list[dict[str, float]] = []
+            freeze = typed_cfg.trainer.freeze_encoder_epochs
+            enc = getattr(unwrap(net), "module", unwrap(net))
+            stage = getattr(enc, "stage", None)
+            if freeze and stage is not None:
+                for param in stage.parameters():
+                    param.requires_grad_(epoch >= freeze)
             net.train()
             projector.train()
             pred_projector.train()
@@ -592,6 +608,8 @@ def main(cfg: DictConfig) -> None:
             )
 
             for i, (imgs, _, _, features) in enumerate(progress):
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
                 metrics = train_step(
                     net,
                     projector,
@@ -612,6 +630,10 @@ def main(cfg: DictConfig) -> None:
                     step=step,
                 )
                 step += 1
+                if device.type == "cuda":
+                    metrics["peak_alloc_gb"] = (
+                        torch.cuda.max_memory_allocated(device) / 1e9
+                    )
                 scheduler.step()
                 progress.set_postfix(
                     {

@@ -1,11 +1,10 @@
 defaults:
   - model: convnextv2_tiny_3d
   - _self_
-  - experiment: null
 
+experiment: jepa-fm-debug
 run_name: lejepa
 seed: 123
-experiment: jepa-fm-debug
 
 model:
   drop_path_rate: 0.05 # ramped linearly from 0 to specified rate, runs every forward pass

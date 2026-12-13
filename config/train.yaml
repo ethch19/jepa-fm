@@ -1,8 +1,8 @@
 defaults:
   - model: convnextv2_huge_3d
   - _self_
-  - experiment: null
 
+experiment: jepa-fm-pretrain
 run_name: lejepa
 seed: 123
 

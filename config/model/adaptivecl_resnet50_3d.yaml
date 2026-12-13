@@ -1,0 +1,19 @@
+_target_: jepa_fm.runtime.finetune.build_encoder
+checkpoint: /home/ethch/AdaptiveCL/checkpoints/adaptivecl.pth
+in_chans: 1
+backbone:
+  _target_: monai.networks.nets.resnet50
+  pretrained: false
+  n_input_channels: 1
+  widen_factor: 2
+  conv1_t_stride: 2
+  feed_forward: false
+  spatial_dims: 3
+  bias_downsample: true
+method: stage
+unfreeze: layer4.2
+feature_dim: 4096
+checkpoint_prefix: backbone.
+head: none
+head_activation: none
+reinit_blocks: 0
