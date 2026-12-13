@@ -31,12 +31,20 @@ def _freeze(module: nn.Module) -> None:
         p.requires_grad_(False)
 
 
+def _stage_module(backbone: nn.Module, unfreeze: str | Sequence[str]) -> nn.Module:
+    names = [unfreeze] if isinstance(unfreeze, str) else list(unfreeze)
+    if not names:
+        raise ValueError("unfreeze cannot be empty")
+    modules = [backbone.get_submodule(name) for name in names]
+    return modules[0] if len(modules) == 1 else nn.Sequential(*modules)
+
+
 def _apply_stage_unfreeze(
-    backbone: nn.Module, unfreeze: str | None
+    backbone: nn.Module, unfreeze: str | Sequence[str] | None
 ) -> tuple[Sequence[nn.Module], frozenset[int]]:
     if unfreeze is None:
         raise ValueError("method 'stage' needs unfreeze=<dotted path of the trainable module>")
-    stage = backbone.get_submodule(unfreeze)
+    stage = _stage_module(backbone, unfreeze)
     _freeze(backbone)
     for p in stage.parameters():
         p.requires_grad_(True)
@@ -55,7 +63,7 @@ def _apply_stage_unfreeze(
 
 
 def _finetune_full(
-    backbone: nn.Module, unfreeze: str | None
+    backbone: nn.Module, unfreeze: str | Sequence[str] | None
 ) -> tuple[Sequence[nn.Module], frozenset[int]]:
     if unfreeze is not None:
         raise ValueError(f"method 'full' unfreezes everything; drop unfreeze (got {unfreeze!r})")
@@ -64,7 +72,9 @@ def _finetune_full(
     return [], frozenset(id(p) for p in backbone.parameters())
 
 
-METHODS: dict[str, Callable[[nn.Module, str | None], tuple[Sequence[nn.Module], frozenset[int]]]] = {
+METHODS: dict[
+    str, Callable[[nn.Module, str | Sequence[str] | None], tuple[Sequence[nn.Module], frozenset[int]]]
+] = {
     "full": _finetune_full,
     "stage": _apply_stage_unfreeze,
 }
@@ -169,7 +179,7 @@ def build_encoder(
     checkpoint: str,
     backbone: nn.Module,
     method: str = "stage",
-    unfreeze: str = "layer4.2",
+    unfreeze: str | Sequence[str] = "layer4.2",
     checkpoint_prefix: str | None = None,
     feature_dim: int | None = None,
     head: str = "none",
@@ -186,7 +196,7 @@ def build_encoder(
     if method not in METHODS:
         raise ValueError(f"method must be one of {sorted(METHODS)}, got {method}")
     frozen, low_ids = METHODS[method](backbone, unfreeze)
-    stage = backbone if method == "full" else backbone.get_submodule(unfreeze)
+    stage = backbone if method == "full" else _stage_module(backbone, unfreeze)
     reinitialised: tuple[nn.Module, ...] = ()
     if reinit_blocks:
         if method != "stage":

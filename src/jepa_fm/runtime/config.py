@@ -12,7 +12,7 @@ class ModelConfig:
     checkpoint: str | None = None
     backbone: Any = None 
     method: str = "stage" # `full` or `stage` for fine-tune method
-    unfreeze: str | None = "layer4.2" # specific stage to fine-tune
+    unfreeze: Any = "layer4.2" # dotted path of the trainable stage(s), one name or a list
     checkpoint_prefix: str | None = None # state-dict key prefix. set to None = auto-detect
     feature_dim: int | None = None # width the head consumes
     head: str = "none" # none, linear, mlp
