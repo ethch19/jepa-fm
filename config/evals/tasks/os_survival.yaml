@@ -1,0 +1,20 @@
+# overall survival in days
+name: os_survival
+endpoint:
+  kind: survival
+  time_column: Overall.survival..days.
+  event_column: OS.event
+  time_unit: days
+datasets:
+  - name: LCIO
+    role: pooled
+    meta_file: /mnt/ethch/data/LCIO/lesions.parquet # node_id, npy_img_path, centroids, patient_id
+    labels_file: /mnt/ethch/data/LCIO/LCIO_ANON_Oct26.csv
+    join: [patient_id, "Study ID"]
+    group: patient_id
+    balance: [Gender, PerformanceStatus, Line, Drug, Age] # smd
+val_fraction: 0.2
+seed: 123
+smd_tolerance: 0.1
+n_tries: 200 # smb tries
+cache: true # false = always extract, never re-use cache

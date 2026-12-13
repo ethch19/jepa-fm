@@ -705,6 +705,13 @@ def main(cfg: DictConfig) -> None:
 
         metrics_log.flush()
         epoch_log.flush()
+        if typed_cfg.evals.enabled:
+            try:
+                from jepa_fm.evals.hook import run_after_training
+
+                run_after_training(typed_cfg.evals, saved)
+            except Exception as exc:
+                print(f"evals failed: {exc}")
         try:
             log_metric_figures(
                 {**metrics_log.history, **epoch_log.history},

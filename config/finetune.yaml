@@ -6,6 +6,13 @@ experiment: jepa-fm-finetune
 run_name: adaptivecl-full
 seed: 123
 
+evals:
+  enabled: true
+  config_dir: config/evals/tasks
+  tasks: [] # empty = every yaml within /tasks
+  checkpoints: 3 # 1 = the last checkpoint, n = the last n, "all"
+  stats: {n_boot: 1000, n_perm: 1000, seed: 123}
+
 model:
   method: full
   unfreeze: null

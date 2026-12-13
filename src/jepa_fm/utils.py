@@ -130,7 +130,8 @@ def log_metric_figures(
             ax.grid(alpha=0.3)
         for ax in list(axes.flat)[len(series) :]:
             ax.axis("off")
-        fig.suptitle(group, fontsize=11)
+        if group != "probe":
+            fig.suptitle(group, fontsize=11)
         fig.tight_layout()
 
         artifact = f"figures/{group}.png"

@@ -1,80 +1,20 @@
+from collections.abc import Callable, Mapping
 import json
-import os
-from dataclasses import asdict, dataclass
-from datetime import datetime
 from pathlib import Path
 
-import hydra
-import mlflow
 import numpy as np
 import pandas as pd
 import torch
-from dotenv import load_dotenv
 from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import OmegaConf
 from torch import nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from jepa_fm.data.downstream import (
-    Endpoint,
-    EvaluationDataset,
-    parse_endpoint,
-    validate_endpoint,
-)
+from jepa_fm.data.downstream import EvaluationDataset
 from jepa_fm.models.utils import global_average_pooling
-from jepa_fm.runtime.lejepa import AMP_DTYPE, git_sha, mirror_mlflow_env
 
-REPO = Path(__file__).parents[3]
-
-
-@dataclass(frozen=True)
-class Cohort:
-    name: str
-    role: str
-    meta_file: Path
-    endpoint: Endpoint
-
-
-def resolve_meta_file(name: str, meta_path: Path, meta_file: str | None) -> Path:
-    if meta_file:
-        path = Path(meta_file).expanduser()
-        if not path.is_absolute():
-            path = meta_path / path
-    else:
-        candidates = [meta_path / f"{name}{ext}" for ext in (".parquet", ".csv")]
-        path = next((candidate for candidate in candidates if candidate.is_file()), None)
-        if path is None:
-            raise ValueError(
-                f"cohort {name!r}: no metadata file; tried "
-                f"{[str(candidate) for candidate in candidates]}"
-            )
-    if not path.is_file():
-        raise ValueError(f"cohort {name!r}: metadata file not found at {path}")
-    return path
-
-
-def parse_datasets(cfg: DictConfig, meta_path: Path) -> list[Cohort]:
-    cohorts = []
-    for raw in cfg.datasets:
-        name = raw["name"]
-        if (role := raw.get("role")) not in {"train", "test"}:
-            raise ValueError(
-                f"cohort {name!r}: role must be 'train' or 'test', got {role!r}"
-            )
-        cohorts.append(
-            Cohort(
-                name,
-                role,
-                resolve_meta_file(name, meta_path, raw.get("meta_file")),
-                parse_endpoint(raw["endpoint"]),
-            )
-        )
-    if not cohorts:
-        raise ValueError(
-            "no datasets declared in config/eval.yaml; add at least one cohort"
-        )
-    return cohorts
+FeatureExtractor = Callable[[pd.DataFrame, str], tuple[np.ndarray, list[str]]]
 
 
 def load_encoder(
@@ -90,11 +30,29 @@ def load_encoder(
     net = instantiate(OmegaConf.create(model_cfg))
     net.load_state_dict(ckpt["model"])
     net.to(device).eval()
-    return (
-        net,
-        {"crop_size": list(data["crop_size"]), "voxel_format": data["voxel_format"]},
-        model_cfg["_target_"],
-    )
+    data_cfg = {"crop_size": list(data["crop_size"]), "voxel_format": data["voxel_format"]}
+    net.eval_data_cfg = data_cfg
+    return net, data_cfg, model_cfg["_target_"]
+
+
+def build_extractor(
+    net: nn.Module,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    batch_size: int,
+    num_workers: int,
+) -> FeatureExtractor:
+    data_cfg = getattr(net, "eval_data_cfg", None)
+    if data_cfg is None:
+        raise ValueError("build_extractor needs a net returned by load_encoder")
+
+    def extract(frame: pd.DataFrame, name: str) -> tuple[np.ndarray, list[str]]:
+        ds = EvaluationDataset(
+            frame, data_cfg["crop_size"], data_cfg["voxel_format"], name=name
+        )
+        return extract_cohort(net, ds, device, amp_dtype, batch_size, num_workers)
+
+    return extract
 
 
 @torch.no_grad()
@@ -125,13 +83,20 @@ def extract_cohort(
 
 
 def cache_paths(cache_dir: Path, ckpt: Path, name: str) -> tuple[Path, Path, Path]:
-    # ckpt.stem alone collides between runs (every run has an epoch_10.pt); the parent
-    # dir is run_name_<stamp>_<run_id>, so keep it as the run level of the cache.
     root = cache_dir / ckpt.parent.name / ckpt.stem
     return root / f"{name}.npz", root / f"{name}.labels.parquet", root / f"{name}.json"
 
 
-def cache_mismatch(npz: Path, sidecar: Path, expected: dict) -> str | None:
+def load_features(npz: Path) -> tuple[np.ndarray, list[str]]:
+    with np.load(Path(npz)) as data:
+        return data["features"], [str(uuid) for uuid in data["uuid"]]
+
+
+def load_labels(path: Path) -> pd.DataFrame:
+    return pd.read_parquet(Path(path))
+
+
+def cache_mismatch(npz: Path, sidecar: Path, expected: Mapping[str, object]) -> str | None:
     labels = npz.with_name(npz.name.replace(".npz", ".labels.parquet"))
     for path in (npz, labels, sidecar):
         if not path.is_file():
@@ -166,106 +131,3 @@ def write_cache(
     sidecar_path.write_text(json.dumps(sidecar, indent=2))
     return sidecar
 
-
-def log_extraction(
-    name: str,
-    sidecar: dict,
-    summary: dict[str, float],
-    experiment: str,
-    decision: str,
-) -> None:
-    mirror_mlflow_env()
-    mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "mlruns"))
-    mlflow.set_experiment(experiment)
-    values = {**sidecar, **summary}
-    with mlflow.start_run(run_name=f"extract-{name}"):
-        mlflow.set_tags(
-            {
-                "dataset": name,
-                "role": sidecar["role"],
-                "ckpt": sidecar["ckpt"],
-                "cache_decision": decision,
-            }
-        )
-        mlflow.log_params(
-            {
-                key: value if isinstance(value, (str, int, float, bool)) else str(value)
-                for key, value in values.items()
-            }
-        )
-
-
-@hydra.main(version_base=None, config_path=str(REPO / "config"), config_name="eval")
-def main(cfg: DictConfig) -> None:
-    load_dotenv(REPO / ".env")
-    ckpt = Path(cfg.ckpt).expanduser().resolve()
-    if not ckpt.is_file():
-        raise ValueError(f"ckpt must point at a checkpoint file, got {cfg.ckpt!r}")
-    if cfg.amp not in (None, "bf16"):
-        raise ValueError(f"amp must be null or 'bf16', got {cfg.amp!r}")
-    if cfg.cache_dir:
-        cache_dir = Path(cfg.cache_dir).expanduser()
-    elif root := os.environ.get("CKPT_DIR"):
-        cache_dir = Path(root).expanduser() / "embeddings"
-    else:
-        raise RuntimeError(
-            "CKPT_DIR is not set and cache_dir is null; set one of them (.env is read from the repo root)"
-        )
-
-    device = torch.device(cfg.device)
-    amp_dtype = AMP_DTYPE if cfg.amp else None
-    cohorts = parse_datasets(cfg, Path(cfg.meta_path).expanduser())
-    net, data_cfg, model_target = load_encoder(ckpt, device)
-    stat = ckpt.stat()
-    expected = {
-        "ckpt_size": stat.st_size,
-        "ckpt_mtime_ns": stat.st_mtime_ns,
-        "crop_size": data_cfg["crop_size"],
-        "voxel_format": data_cfg["voxel_format"],
-        "model_target": model_target,
-    }
-
-    for cohort in cohorts:
-        ds = EvaluationDataset(
-            cohort.meta_file, data_cfg["crop_size"], data_cfg["voxel_format"]
-        )
-        summary = validate_endpoint(ds.labels, cohort.endpoint, cohort.name)
-        npz, labels_path, sidecar_path = cache_paths(cache_dir, ckpt, cohort.name)
-
-        if (reason := "force: true" if cfg.force else cache_mismatch(npz, sidecar_path, expected)) is None:
-            sidecar, decision = json.loads(sidecar_path.read_text()), "hit"
-        else:
-            print(f"cohort={cohort.name}: recomputing ({reason})")
-            features, uuids = extract_cohort(
-                net, ds, device, amp_dtype, cfg.batch_size, cfg.num_workers
-            )
-            sidecar = write_cache(
-                npz,
-                labels_path,
-                sidecar_path,
-                features,
-                uuids,
-                ds.labels,
-                {
-                    "ckpt": str(ckpt),
-                    "ckpt_size": stat.st_size,
-                    "ckpt_mtime_ns": stat.st_mtime_ns,
-                    "crop_size": data_cfg["crop_size"],
-                    "voxel_format": data_cfg["voxel_format"],
-                    "model_target": model_target,
-                    "feature_dim": int(features.shape[1]),
-                    "n_rows": int(features.shape[0]),
-                    "amp": cfg.amp,
-                    "git_sha": git_sha(),
-                    "written_at": datetime.now().isoformat(timespec="seconds"),
-                    "role": cohort.role,
-                    "endpoint": asdict(cohort.endpoint),
-                },
-            )
-            decision = "written"
-
-        print(
-            f"cohort={cohort.name} rows={len(ds)} dim={sidecar['feature_dim']} "
-            f"cache={decision}"
-        )
-        log_extraction(cohort.name, sidecar, summary, cfg.mlflow.experiment, decision)

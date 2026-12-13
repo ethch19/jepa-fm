@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from jepa_fm.data.utils import VoxelFormat
 from typing import Any
 
@@ -137,6 +137,20 @@ class LoaderConfig:
     prefetch_factor: int
     pin_memory: bool
 
+@dataclass
+class EvalsConfig:
+    enabled: bool = False
+    config_dir: str = "config/evals/tasks"
+    tasks: list[str] = field(default_factory=list)
+    checkpoints: int | str = 1
+    cache_dir: str | None = None
+    split_dir: str | None = None
+    batch_size: int = 8
+    num_workers: int = 8
+    recompute_cache: bool = False
+    mlflow_experiment: str = "jepa-fm-eval"
+    stats: dict[str, int] = field(default_factory=dict)
+
 # == YAML CONFIG ==
 @dataclass
 class LeJepaConfig:
@@ -152,4 +166,5 @@ class LeJepaConfig:
     probe: ProbeConfig
     trainer: TrainerConfig
     loader: LoaderConfig
+    evals: EvalsConfig = field(default_factory=EvalsConfig)
     experiment: Any | None = None

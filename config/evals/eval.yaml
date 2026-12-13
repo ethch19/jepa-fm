@@ -1,0 +1,14 @@
+defaults:
+  - _self_
+
+ckpt: /path/to/checkpoint.pt
+config_dir: config/evals/tasks
+tasks: [] # empty = every yaml in config_dir
+checkpoints: 1 # 1 = the last checkpoint of a run directory, n = the last n, or "all"
+cache_dir: null # null = CKPT_DIR/embeddings
+split_dir: null # null = cache_dir/splits
+recompute_cache: false # override to re-extract features
+batch_size: 8
+num_workers: 8
+mlflow_experiment: jepa-fm-eval
+stats: {n_boot: 1000, n_perm: 1000, seed: 0}
