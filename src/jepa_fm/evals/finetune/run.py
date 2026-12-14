@@ -19,7 +19,12 @@ from jepa_fm.evals.extract import load_encoder
 from jepa_fm.evals.finetune.data import build_frame_loader, build_loaders
 from jepa_fm.evals.finetune.train import FinetuneConfig, build_model, fit
 from jepa_fm.evals.models import SELECTION_METRIC
-from jepa_fm.evals.report import eval_sets, plot_km_sets, report_dir, write_results
+from jepa_fm.evals.report import (
+    checkpoint_dir,
+    eval_sets,
+    plot_km_sets,
+    write_results,
+)
 from jepa_fm.evals.stats import StatsConfig
 from jepa_fm.evals.tasks import DatasetRole, Endpoint, EndpointKind, TaskSpec
 from jepa_fm.models.utils import global_average_pooling
@@ -157,7 +162,7 @@ def run_finetune_task(
         selected=True,
         extra={"epoch": best["epoch"]},
     )
-    out_dir = report_dir(cfg.cache_dir)
+    out_dir = checkpoint_dir(cfg.cache_dir, ckpt)
     out_dir.mkdir(parents=True, exist_ok=True)
     for eval_set in eval_sets(scored.rows):
         _plot_history(history, metric, task.name, eval_set, out_dir)

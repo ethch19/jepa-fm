@@ -28,9 +28,9 @@ from jepa_fm.evals.finetune.run import FinetuneEvalConfig, finetune_config, run_
 from jepa_fm.evals.ingest import build_frame, labelled_rows
 from jepa_fm.evals.linear_probe import ProbeConfig, probe_config, run_probe_task
 from jepa_fm.evals.report import (
+    checkpoint_dir,
     eval_run,
     log_results,
-    report_dir,
     report_task,
     splits_dir,
     write_results,
@@ -106,7 +106,7 @@ def evaluate(
     return Evaluation(
         summary=frame[extract].reset_index(drop=True),
         probe=frame[~extract].reset_index(drop=True),
-        out_dir=report_dir(cache_dir),
+        out_dir=checkpoint_dir(cache_dir, ckpt),
     )
 
 
@@ -187,7 +187,7 @@ def run_stages(
     if probe_cfg is None and finetune_cfg is None:
         return summary
 
-    out_dir = report_dir(cfg.cache_dir)
+    out_dir = checkpoint_dir(cfg.cache_dir, Path(str(expected["ckpt"])))
     out_dir.mkdir(parents=True, exist_ok=True)
     cursor = 0
     if probe_cfg is not None:

@@ -32,6 +32,11 @@ def splits_dir(cache_dir: Path) -> Path:
     return report_dir(cache_dir) / "splits"
 
 
+def checkpoint_dir(cache_dir: Path, ckpt: Path) -> Path:
+    # the stem alone repeats across runs (epoch_0099.pt), so key on the run dir too
+    return report_dir(cache_dir) / Path(ckpt).parent.name / Path(ckpt).stem
+
+
 @contextmanager
 def eval_run(experiment: str, run_name: str, nested: bool = False) -> Generator[None]:
     if not nested:
