@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 import math
 import os
@@ -241,6 +241,22 @@ def log_results(frame: pd.DataFrame, artifact_dir: Path | None = None) -> None:
     mlflow.log_metrics(_selected_metrics(frame))
     if artifact_dir is not None:
         mlflow.log_artifacts(str(artifact_dir), artifact_path="eval")
+
+
+def log_endpoint(
+    experiment: str, run_name: str, frame: pd.DataFrame, artifact_dir: Path
+) -> None:
+    """One run per finished endpoint, so a crash keeps what the earlier ones logged"""
+    with eval_run(experiment, run_name, nested=mlflow.active_run() is not None):
+        log_results(frame, artifact_dir)
+
+
+def log_or_warn(task: str, log: Callable[[], None]) -> None:
+    """An mlflow outage must not abort a sweep or discard finished endpoints"""
+    try:
+        log()
+    except Exception as err:  # noqa: BLE001 - any tracking failure keeps the local results
+        print(f"mlflow logging failed for {task}: {err}; local results kept")
 
 
 def _selected_metrics(frame: pd.DataFrame) -> dict[str, float]:

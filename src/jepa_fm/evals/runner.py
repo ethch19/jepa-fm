@@ -30,6 +30,8 @@ from jepa_fm.evals.linear_probe import ProbeConfig, probe_config, run_probe_task
 from jepa_fm.evals.report import (
     checkpoint_dir,
     eval_run,
+    log_endpoint,
+    log_or_warn,
     log_results,
     report_task,
     splits_dir,
@@ -187,7 +189,8 @@ def run_stages(
     if probe_cfg is None and finetune_cfg is None:
         return summary
 
-    out_dir = checkpoint_dir(cfg.cache_dir, Path(str(expected["ckpt"])))
+    ckpt = Path(str(expected["ckpt"]))
+    out_dir = checkpoint_dir(cfg.cache_dir, ckpt)
     out_dir.mkdir(parents=True, exist_ok=True)
     cursor = 0
     if probe_cfg is not None:
@@ -203,7 +206,14 @@ def run_stages(
                 out_dir,
                 probe_cfg.max_survival_days,
             )
-            probe_frames.append(frame.assign(ckpt=str(expected["ckpt"])))
+            rows = frame.assign(ckpt=str(expected["ckpt"]))
+            log_or_warn(
+                task.name,
+                lambda: log_endpoint(
+                    cfg.mlflow_experiment, _endpoint_run(ckpt, task.name), rows, out_dir
+                ),
+            )
+            probe_frames.append(rows)
             winners.append(winner)
         results = pd.concat(probe_frames, ignore_index=True)
         best = pd.concat(winners, ignore_index=True)
@@ -213,7 +223,6 @@ def run_stages(
         frames.append(results)
 
     if finetune_cfg is not None:
-        ckpt = Path(str(expected["ckpt"]))
         cursor = 0
         fine_frames: list[pd.DataFrame] = []
         for task in tasks:
@@ -305,6 +314,12 @@ def epoch_of(ckpt: Path) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _endpoint_run(ckpt: Path, task: str) -> str:
+    """<run>/<epoch>/<task>: the name of one endpoint's own run"""
+    epoch = epoch_of(ckpt)
+    return f"{ckpt.parent.name}/{epoch if epoch is not None else 'unknown'}/{task}"
+
+
 def log_summary(
     ckpt: Path,
     summary: pd.DataFrame,
@@ -314,6 +329,16 @@ def log_summary(
     mlflow.set_tags({"ckpt": str(ckpt)} | ({} if epoch is None else {"epoch": str(epoch)}))
     mlflow.log_param("n_datasets", len(summary))
     mlflow.log_dict({"datasets": summary.to_dict("records")}, "datasets.json")
+
+
+def log_checkpoint(
+    experiment: str, ckpt: Path, result: Evaluation, nested: bool = False
+) -> None:
+    """The aggregate for one checkpoint, into the run the caller opened."""
+    with eval_run(experiment, f"eval-{ckpt.stem}", nested=nested):
+        log_summary(ckpt, result.summary)
+        if not result.probe.empty:
+            log_results(result.probe, result.out_dir)
 
 
 def load_evals_tasks(evals: EvalsConfig) -> list[TaskSpec]:
@@ -377,10 +402,10 @@ def main(cfg: DictConfig) -> None:
         result = evaluate(chosen, tasks, evals)
         print(f"ckpt={chosen.name}")
         print(result.summary.to_string(index=False))
-        with eval_run(evals.mlflow_experiment, f"eval-{chosen.stem}"):
-            log_summary(chosen, result.summary)
-            if not result.probe.empty:
-                log_results(result.probe, result.out_dir)
+        log_or_warn(
+            chosen.stem,
+            lambda: log_checkpoint(evals.mlflow_experiment, chosen, result),
+        )
 
 
 if __name__ == "__main__":

@@ -5,11 +5,11 @@ import mlflow
 import pandas as pd
 
 from jepa_fm.evals.extract import FeatureExtractor, build_extractor
-from jepa_fm.evals.report import eval_run, log_results
+from jepa_fm.evals.report import log_or_warn
 from jepa_fm.evals.runner import (
     evaluate,
     load_evals_tasks,
-    log_summary,
+    log_checkpoint,
     select_checkpoints,
 )
 from jepa_fm.runtime.config import EvalsConfig
@@ -33,9 +33,9 @@ def run_after_training(
         ckpt = Path(ckpt).expanduser()
         result = evaluate(ckpt, tasks, evals, extractor_factory)
         print(f"ckpt={ckpt.name}: {len(result.summary)} row(s)")
-        with eval_run(evals.mlflow_experiment, f"eval-{ckpt.stem}", nested=nested):
-            log_summary(ckpt, result.summary)
-            if not result.probe.empty:
-                log_results(result.probe, result.out_dir)
+        log_or_warn(
+            ckpt.stem,
+            lambda: log_checkpoint(evals.mlflow_experiment, ckpt, result, nested),
+        )
         summaries.append(result.summary.assign(ckpt=str(ckpt)))
     return pd.concat(summaries, ignore_index=True)
