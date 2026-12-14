@@ -24,7 +24,7 @@ from jepa_fm.evals.tasks import DatasetRole, EndpointKind, TaskSpec
 from jepa_fm.evals.targets import Target, subset, target_from_frame
 from jepa_fm.runtime.config import EvalsConfig
 
-_CV_ERRORS = (ValueError, TypeError, RuntimeError, ImportError)
+_CV_ERRORS = (ValueError, TypeError, RuntimeError, ImportError, ArithmeticError)
 SKIP_MODELS = "skip_models"  # reserved per-selector key, read here and not by the selectors
 
 
@@ -111,7 +111,10 @@ def run_probe_task(
                         dev_x[train][:, keep], subset(dev_target, train), cfg,
                     )
                 except _CV_ERRORS as exc:
-                    print(f"[{task.name}] skipped {selector_name}:{model_name} fold {fold}: {exc}")
+                    print(
+                        f"[{task.name}] skipped {selector_name}:{model_name} "
+                        f"fold {fold}: {_reason(exc)}"
+                    )
                     continue
                 width = selector.transform(dev_x[train][:, keep]).shape[1]
                 masks[(selector_name, model_name, fold)] = _mask(
@@ -353,10 +356,15 @@ def _fitted_selectors(
             selector = make_selector(name, params, cfg.fold_seed, cfg.max_features)
             selector.fit(x[:, _keep(x, cfg.var_eps)], target)
         except _CV_ERRORS as exc:
-            print(f"[{target.kind}] selector {name} is unavailable: {exc}")
+            print(f"[{target.kind}] selector {name} is unavailable: {_reason(exc)}")
             continue
         fitted[name] = selector
     return fitted
+
+
+def _reason(exc: Exception) -> str:
+    """sklearn explains a NaN matrix in a paragraph; a skip report stays one log line"""
+    return " ".join(str(exc).split())
 
 
 def _restrict(

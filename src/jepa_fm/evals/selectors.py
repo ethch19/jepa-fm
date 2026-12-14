@@ -196,7 +196,8 @@ def _target_correlation(x: np.ndarray, values: np.ndarray, kind: SelectorKind) -
 
 
 class _Correlation(_ColumnSelector):
-    supports = _LABEL_KINDS
+    # ranks columns against label_vector(), i.e. the event indicator on a survival target
+    supports = _ALL_KINDS
     criterion = "|corr|"
 
     def _select(self, x: np.ndarray, target: Target) -> tuple[np.ndarray, np.ndarray | None]:
@@ -318,7 +319,8 @@ class _Boruta(_ColumnSelector):
 
 
 class _RFE(_ColumnSelector):
-    supports = _LABEL_KINDS
+    # like _Correlation: label_vector() is the event indicator on a survival target
+    supports = _ALL_KINDS
     criterion = "ranking"
 
     def _select(self, x: np.ndarray, target: Target) -> tuple[np.ndarray, np.ndarray | None]:

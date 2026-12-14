@@ -5,6 +5,7 @@ from enum import StrEnum
 from typing import Protocol
 
 import numpy as np
+from scipy.linalg import qr
 from scipy.special import softmax
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
@@ -259,14 +260,74 @@ class _SurvivalModel(_Model):
         return structured_survival(target)
 
 
+# cox needs a design matrix the Newton step can invert, and the embeddings do not provide one:
+# features are constant, duplicated, huge-scale or partly missing, and the `none` selector
+# keeps all of them, so the matrix is wider than the number of rows
+_DESIGN_STD_EPS = 1.0e-8  # a column this flat carries no signal and explodes when z-scored
+_DESIGN_RANK_TOL = 1.0e-10  # relative |R_ii| cutoff of the QR pivot rank test
+_FIT_ERRORS = (ValueError, ArithmeticError)
+
+
+def _independent(z: np.ndarray) -> np.ndarray:
+    """Indices of a maximal linearly independent subset, chosen by QR column pivoting"""
+    factor, pivots = qr(z, mode="r", pivoting=True)
+    diagonal = np.abs(np.diag(factor))
+    if not diagonal.size or diagonal[0] <= 0.0:
+        return np.zeros(0, dtype=np.intp)
+    rank = int(np.count_nonzero(diagonal > _DESIGN_RANK_TOL * diagonal[0]))
+    return np.sort(np.asarray(pivots, dtype=np.intp)[:rank])
+
+
+def _design_columns(x: np.ndarray, label: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Column indices, means and scales of the finite, varying, independent columns"""
+    x = np.asarray(x, dtype=np.float64)
+    finite = np.isfinite(x)
+    n_finite = finite.sum(axis=0)
+    mean = np.where(finite, x, 0.0).sum(axis=0) / np.maximum(n_finite, 1)
+    filled = np.where(finite, x, mean)  # non-finite entries take their column mean
+    std = filled.std(axis=0)
+    varying = np.flatnonzero((n_finite > 0) & np.isfinite(std) & (std > _DESIGN_STD_EPS))
+    if not varying.size:
+        raise ValueError(
+            f"{label}: no finite, varying column among {x.shape[1]}: "
+            f"every column is constant or non-finite"
+        )
+    scaled = (filled[:, varying] - mean[varying]) / std[varying]
+    columns = varying[_independent(scaled)]
+    if not columns.size:
+        raise ValueError(
+            f"{label}: the {varying.size} varying columns are linearly dependent"
+        )
+    return columns, mean[columns], std[columns]
+
+
+def _apply_design(
+    x: np.ndarray, columns: np.ndarray, mean: np.ndarray, scale: np.ndarray
+) -> np.ndarray:
+    """Z-scored kept columns; a non-finite value on a scoring row takes the training mean"""
+    selected = np.asarray(x, dtype=np.float64)[:, columns]
+    filled = np.where(np.isfinite(selected), selected, mean)
+    return (filled - mean) / scale
+
+
 class _Cox(_SurvivalModel):
     def fit(self, x: np.ndarray, target: Target) -> _Cox:
         labels = self._labels(target)
-        self._estimator = self._build(x, target).fit(x, labels)
+        time = labels["time"]
+        bad = ~np.isfinite(time) | (time <= 0.0)
+        if bad.any():
+            raise ValueError(
+                f"{self.kind}: cox needs a finite positive time axis, "
+                f"{int(np.count_nonzero(bad))} of {time.size} rows are not"
+            )
+        self._design = _design_columns(x, str(self.kind))
+        design = _apply_design(x, *self._design)
+        self._estimator = self._build(design, target).fit(design, labels)
         return self
 
     def score(self, x: np.ndarray) -> np.ndarray:
-        return np.asarray(self._estimator.predict(x), dtype=np.float64)
+        scored = _apply_design(x, *self._design)
+        return np.asarray(self._estimator.predict(scored), dtype=np.float64)
 
     def _pick_alpha(self, x: np.ndarray, target: Target) -> float:
         grid = _grid(self._param("alpha", 1.0))
@@ -279,9 +340,12 @@ class _Cox(_SurvivalModel):
         for alpha in grid:
             fold_scores = []
             for train, val in splits:
-                model = CoxPHSurvivalAnalysis(alpha=alpha, n_iter=100, ties="efron").fit(
-                    x[train], structured_survival(subset(target, train))
-                )
+                try:
+                    model = CoxPHSurvivalAnalysis(alpha=alpha, n_iter=100, ties="efron").fit(
+                        x[train], structured_survival(subset(target, train))
+                    )
+                except _FIT_ERRORS:  # an inner fold too degenerate to fit drops out
+                    continue
                 if event[val].any():
                     risk = model.predict(x[val])
                     fold_scores.append(concordance_index_censored(event[val], time[val], risk)[0])
@@ -306,6 +370,7 @@ class _Cox(_SurvivalModel):
             ties="efron",
         )
 
+    _design: tuple[np.ndarray, np.ndarray, np.ndarray]
     _estimator: CoxPHSurvivalAnalysis | CoxnetSurvivalAnalysis
 
 
