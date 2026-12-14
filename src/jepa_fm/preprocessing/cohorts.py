@@ -51,6 +51,7 @@ PDL1_MARKERS = ("%", "<", ">", "=", "≥")
 PDL1_NOISE = " \t\r\n%<>=≥"
 DCB_MONTHS = 6.0
 PD1_ID = "PD-1-Lung-{:05d}"
+PD1_CRF_ID = re.compile(r"^PD-1-Lung-0*(\d+)$")
 MSK_DICOM_ID = re.compile(r"/mskmind_lung/(\d+)")
 
 LCIO_IBOR = "iBOR"
@@ -122,11 +123,25 @@ def as_patient_id(value: object) -> str:
     return str(value).strip()
 
 
+def match_id(value: object) -> str:
+    """Canonical key for matching ids: text, with zero padding dropped when numeric.
+
+    A scan folder can pad an id that the CRF table stores as a number, so both
+    sides of a match go through this; the emitted id keeps its own exact value.
+    """
+    text = as_patient_id(value)
+    if not text.isdigit():
+        return text
+    return text.lstrip("0") or "0"
+
+
 def pd1_patient_id(value: object) -> str:
-    """`1_pre` / `1_pre_mask.nii.gz` -> `PD-1-Lung-00001`."""
+    """`1_pre` / `1_pre_mask.nii.gz` / `PD-1-Lung-00001` -> `PD-1-Lung-00001`."""
     stem = Path(str(value).strip()).name
     for suffix in (SCAN_SUFFIX, ".nii"):
         stem = stem.removesuffix(suffix)
+    if (match := PD1_CRF_ID.match(stem)) is not None:
+        return PD1_ID.format(int(match.group(1)))
     return PD1_ID.format(int(stem.split("_")[0]))
 
 
@@ -453,13 +468,13 @@ def msk_pairs(root: Path, write: bool = False, overwrite: bool = False) -> list[
     """SEGMENTATIONS holds a labelled volume; keep the tumour label_indices.csv names."""
     labels = pd.read_csv(root / "LABELS" / "label_indices.csv", low_memory=False)
     keep = {
-        as_patient_id(identifier): int(index)
+        match_id(identifier): int(index)
         for identifier, index in zip(labels["ID"], labels["Label_Index"])
     }
     pairs = [
         (stem, scan, mask)
         for stem, scan, mask in paired_scans(root / "IMAGES", root / "SEGMENTATIONS")
-        if as_patient_id(stem) in keep
+        if match_id(stem) in keep
     ]
     wanted = set(keep.values())
     if not pairs:
@@ -467,24 +482,24 @@ def msk_pairs(root: Path, write: bool = False, overwrite: bool = False) -> list[
 
     targets: list[Pair] = []
     binary_only = True
-    for position, (stem, scan, mask) in enumerate(pairs):
+    for stem, scan, mask in pairs:
         identifier = as_patient_id(stem)
+        crf_index = keep[match_id(stem)]
         target = root / "npy" / FILTERED_DIR / f"{identifier}{SCAN_SUFFIX}"
-        if position < 5:  # verify the value semantics before trusting the filter
-            values = mask_labels(mask)
-            if min(values) < 0 or max(values) > MAX_MASK_LABEL:
-                raise RuntimeError(
-                    f"MSK-ICI: {mask.name} holds values {sorted(values)}, so it is not a "
-                    "label map; stopping instead of guessing"
-                )
-            if keep[identifier] not in values:
-                logging.warning(
-                    f"MSK-ICI: {mask.name} does not hold label index {keep[identifier]} "
-                    f"(values {sorted(values)})"
-                )
-            binary_only = binary_only and not (values - {0, 1})
+        values = mask_labels(mask)
+        if min(values) < 0 or max(values) > MAX_MASK_LABEL:
+            raise RuntimeError(
+                f"MSK-ICI: {mask.name} holds values {sorted(values)}, so it is not a "
+                "label map; stopping instead of guessing"
+            )
+        if crf_index not in values:
+            raise RuntimeError(
+                f"MSK-ICI: {mask.name} does not hold the CRF label index {crf_index} "
+                f"(values {sorted(values)}); the mask is not the CRF label map"
+            )
+        binary_only = binary_only and not (values - {0, 1})
         if write and (overwrite or not target.is_file()):
-            filter_msk_mask(mask, keep[identifier], target)
+            filter_msk_mask(mask, crf_index, target)
         targets.append((stem, scan, target))
 
     if binary_only and len(wanted) > 1:
@@ -600,10 +615,11 @@ def msk_pdl1(root: Path, source: pd.DataFrame) -> pd.DataFrame:
 
 
 def pd1_response_3m(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    """The CRF `Patient ID` is the scan number; images are keyed `PD-1-Lung-00001`."""
     values = source[column(source, PD1_RESPONSE)].map(binary_label)
-    return finish(
-        source, column(source, PD1_PATIENT_ID), binary_endpoint("response_3m", values)
-    )
+    frame = source.copy()
+    frame[JOIN_COLUMN] = frame[column(frame, PD1_PATIENT_ID)].map(pd1_patient_id)
+    return finish(frame, JOIN_COLUMN, binary_endpoint("response_3m", values))
 
 
 def rome_ibor_binary(root: Path, source: pd.DataFrame) -> pd.DataFrame:
@@ -659,16 +675,26 @@ class Options:
 
 
 def finalise_table(
-    table_path: Path, frame: pd.DataFrame | None, write: bool
+    table_path: Path,
+    frame: pd.DataFrame | None,
+    write: bool,
+    previous: pd.DataFrame | None = None,
 ) -> pd.DataFrame | None:
-    """`label` -> `component`, so a clinical `label` column cannot break the join."""
+    """`label` -> `component`, so a clinical `label` column cannot break the join.
+
+    A resumed `run` skips the pairs whose npy already exists and writes the table
+    with the rows it processed alone, so `previous` is merged back on `node_id`.
+    """
     if frame is None:
         if not table_path.is_file():
             return None
-        frame = pd.read_parquet(table_path)
-    if "label" not in frame.columns:
-        return frame
+        return pd.read_parquet(table_path).rename(columns={"label": COMPONENT_COLUMN})
+
     frame = frame.rename(columns={"label": COMPONENT_COLUMN})
+    if previous is not None:
+        previous = previous.rename(columns={"label": COMPONENT_COLUMN})
+        frame = pd.concat([previous, frame], ignore_index=True)
+        frame = frame.drop_duplicates(subset="node_id", keep="last", ignore_index=True)
     if write:
         frame.to_parquet(table_path, index=False)
     return frame
@@ -679,16 +705,25 @@ def emit_labels(
     root: Path,
     labels: dict[str, pd.DataFrame],
     table: pd.DataFrame | None,
+    source: pd.DataFrame,
     write: bool,
 ) -> None:
     for task, frame in labels.items():
         label, *_ = ENDPOINT_COLUMNS[task]
+        if frame.empty:
+            raise RuntimeError(
+                f"{name}/{task}: no row survived the endpoint encoding out of "
+                f"{len(source)} clinical row(s)"
+            )
         detail = (
             f"{int(frame['os_event'].sum())} events"
             if task == "os_3y"
             else f"{int(frame[label].sum())} positive"
         )
-        logging.info(f"{name}/{task}: {len(frame)} patients, {detail}")
+        logging.info(
+            f"{name}/{task}: {len(frame)} patients, {detail}, "
+            f"dropped {len(source) - len(frame)} of {len(source)} clinical row(s)"
+        )
         if table is not None:
             shared = sorted((set(table.columns) & set(frame.columns)) - {JOIN_COLUMN})
             if shared:
@@ -696,8 +731,18 @@ def emit_labels(
                     f"{name}/{task}: column(s) {shared} are in both {TABLE_NAME} "
                     f"and the labels; rename one of them"
                 )
+            if not frame[JOIN_COLUMN].map(match_id).isin(table[JOIN_COLUMN].map(match_id)).any():
+                raise RuntimeError(
+                    f"{name}/{task}: none of the {len(frame)} {JOIN_COLUMN} values "
+                    f"matches a patient in {TABLE_NAME}"
+                )
         else:
             logging.warning(f"{name}/{task}: no {TABLE_NAME}, label columns not checked")
+        if task != "os_3y" and frame[label].nunique() < 2:  # survival can hold one event
+            raise RuntimeError(
+                f"{name}/{task}: the endpoint column parsed to the single class "
+                f"{sorted(set(frame[label]))}, so it is not encoded correctly"
+            )
         if write:
             path = root / LABELS_DIR / f"{task}.csv"
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -717,12 +762,16 @@ def prepare_cohort(name: str, options: Options) -> None:
         export_csv(root, *XLSX_TABLES[name], overwrite=options.overwrite)
 
     table = None
+    previous = None
     if not options.labels_only:
         jobs = build_jobs(name, out, PAIRINGS[name](root, options.write, options.overwrite))
         logging.info(f"{name}: {len(jobs)} scan+mask pairs -> {out}")
         if options.write:
+            # run skips the pairs whose npy exists, so its frame is partial on resume
+            if table_path.is_file() and not options.overwrite:
+                previous = pd.read_parquet(table_path)
             table = run(jobs, out, table_path, options.workers, options.overwrite)
-    table = finalise_table(table_path, table, options.write)
+    table = finalise_table(table_path, table, options.write, previous)
 
     try:
         source_path = clinical_path(root, name, overrides.get(name))
@@ -738,7 +787,7 @@ def prepare_cohort(name: str, options: Options) -> None:
         for (dataset, task), build in LABEL_BUILDERS.items()
         if dataset == name
     }
-    emit_labels(name, root, labels, table, options.write)
+    emit_labels(name, root, labels, table, source, options.write)
 
 
 def resolve_datasets(names: Sequence[str] | None) -> tuple[str, ...]:

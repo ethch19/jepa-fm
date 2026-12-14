@@ -50,8 +50,14 @@ def check_join(
 
 
 def match_key(values: pd.Series) -> pd.Series:
-    """Canonical join key, so a re-inferred dtype cannot break the merge."""
-    return values.astype(str)
+    """Canonical join key: text, with zero padding dropped from digit-only ids.
+
+    The parquet keeps the ids the metadata writes, a csv of digit-only ids comes
+    back as int64 and loses any padding, so only the matching is normalised and the
+    frame keeps the metadata-side value.
+    """
+    text = values.astype(str).str.strip()
+    return text.str.replace(r"^0+(?=\d)", "", regex=True)
 
 
 def group_column(spec: DatasetSpec, frame: pd.DataFrame) -> str:
