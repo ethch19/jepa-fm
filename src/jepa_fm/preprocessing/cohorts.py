@@ -1,0 +1,811 @@
+"""Preprocess the external CT cohorts and encode their clinical endpoints.
+
+Per `--dataset`: pair every scan with its mask, run the shared `utils.process`
+pipeline into <DS>/npy + <DS>/lesions.parquet, then encode the endpoints of the
+raw clinical table into <DS>/labels/<task>.csv (config/evals/tasks/*.yaml).
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import math
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from numbers import Integral
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import SimpleITK as sitk
+
+from jepa_fm.preprocessing.utils import (
+    IMAGES_DIR,
+    SEGMENTATIONS_DIR,
+    Job,
+    index_files,
+    run,
+)
+
+DEFAULT_DATA_ROOT = Path("/mnt/ethch/data")
+DATASETS = ("LCIO", "MainLC", "NSCLC-Radiogenomics", "MSK-ICI", "PD-1", "Rome")
+ALL = "all"
+
+TABLE_NAME = "lesions.parquet"
+LABELS_DIR = "labels"
+FILTERED_DIR = "_filtered"
+SCAN_SUFFIX = ".nii.gz"
+SEG_PREFIX = "seg"
+ROME_SEGMENTATION = "segmentation.nii.gz"
+MAX_MASK_LABEL = 64  # a label map, not an intensity volume
+JOIN_COLUMN = "patient_id"
+# utils.process calls the component index `label`; MSK-ICI ships a clinical
+# `label` column and ingest.check_join refuses column names shared with meta
+COMPONENT_COLUMN = "component"
+
+SURVIVAL_CAP_DAYS = 1095.0
+PDL1_THRESHOLD = 50.0
+PDL1_FRACTION_LIMIT = 1.0
+PDL1_MARKERS = ("%", "<", ">", "=", "≥")
+PDL1_NOISE = " \t\r\n%<>=≥"
+DCB_MONTHS = 6.0
+PD1_ID = "PD-1-Lung-{:05d}"
+MSK_DICOM_ID = re.compile(r"/mskmind_lung/(\d+)")
+
+LCIO_IBOR = "iBOR"
+LCIO_RESPONSE_3M = "3m Response"
+LCIO_DCB = "DCB"
+LCIO_PDL1 = "PD-L1 Raw"
+LCIO_STUDY_ID = "Study ID"
+LCIO_BALANCE = ["Gender", "PerformanceStatus", "Line", "Drug", "Age"]
+MAINLC_CARE_ID = "care_id"
+MAINLC_PDL1 = "PD-L1 % (total)"
+MAINLC_SURVIVAL_TIME = "Survival Time (up to 3 years)"
+MAINLC_DEAD = "Dead"
+NSCLC_CASE_ID = "Case ID"
+NSCLC_STATUS = "Survival Status"
+NSCLC_DEATH_DAYS = "Time to Death (days)"
+NSCLC_LAST_ALIVE = "Date of Last Known Alive"
+NSCLC_CT_DATE = "CT Date"
+MSK_IBOR_FILE = "mskcc_ibor.csv"
+MSK_IBOR_PID = "pid"
+MSK_IBOR = "ibor"
+MSK_DICOM_PATH = "dicom_path"
+MSK_PDL1 = "clinical_pdl1_score"
+PD1_PATIENT_ID = "Patient ID"
+PD1_RESPONSE = "Response.1"
+ROME_STUDY_ID = "Study ID"
+# the CRF header really carries a trailing space
+ROME_IBOR = "Best Response (0 PD; 1 SD; 2 PR; 3 CR; 4 Not assessed)"
+ROME_RESPONSE = "Duration of Response (months)"
+
+IBOR_RESPONSE = frozenset({"icr", "ipr"})
+IBOR_NO_RESPONSE = frozenset({"isd", "ipd", "iupd", "icpd"})
+
+# clinical tables we cannot name from the repo alone; --clinical overrides them
+CLINICAL_STEMS: dict[str, str] = {
+    "LCIO": "LCIO_ANON_Oct26",
+    "MainLC": "MainLC",
+    "NSCLC-Radiogenomics": "NSCLC-Radiogenomics",
+    "MSK-ICI": "MSK-ICI",
+    "PD-1": "CRF-updated",
+    "Rome": "IO-Data-CRF FPUCBM",
+}
+CLINICAL_SHEETS: dict[str, str] = {"Rome": "Data"}
+CLINICAL_EXTENSIONS = (".csv", ".xlsx")
+# metadata that is not a clinical table, and must not be picked up by the guess
+NON_CLINICAL = frozenset({MSK_IBOR_FILE.removesuffix(".csv"), "label_indices"})
+# xlsx -> csv once, so the task configs can point at plain csv files
+XLSX_TABLES: dict[str, tuple[str, str]] = {
+    "LCIO": ("LCIO_ANON_Oct26.csv", "Sheet1"),
+    "PD-1": ("CRF-updated.csv", "Sheet1"),
+    "Rome": ("IO-Data-CRF FPUCBM.csv", "Data"),
+}
+
+Pair = tuple[str, Path, Path]
+Pairing = Callable[[Path, bool, bool], list[Pair]]
+LabelBuilder = Callable[[Path, pd.DataFrame], pd.DataFrame]
+
+
+# --- pure encoding helpers -------------------------------------------------
+
+
+def as_patient_id(value: object) -> str:
+    """Int ids (`190310`, `190310.0`) -> '190310'; anything else stripped as text."""
+    if isinstance(value, Integral):
+        return str(int(value))
+    if isinstance(value, float):
+        if math.isnan(value):
+            return ""
+        return str(int(value)) if value.is_integer() else str(value)
+    return str(value).strip()
+
+
+def pd1_patient_id(value: object) -> str:
+    """`1_pre` / `1_pre_mask.nii.gz` -> `PD-1-Lung-00001`."""
+    stem = Path(str(value).strip()).name
+    for suffix in (SCAN_SUFFIX, ".nii"):
+        stem = stem.removesuffix(suffix)
+    return PD1_ID.format(int(stem.split("_")[0]))
+
+
+def msk_dicom_patient_id(value: object) -> str | None:
+    """Middle id of `/.../mskmind_lung/<id>/...`, the per-image patient key."""
+    match = MSK_DICOM_ID.search(str(value))
+    return match.group(1) if match else None
+
+
+def patient_id(dataset: str, stem: str) -> str:
+    """Cohort patient id for a scan stem; only PD-1 and MSK-ICI renumber."""
+    if dataset == "PD-1":
+        return pd1_patient_id(stem)
+    if dataset == "MSK-ICI":
+        return as_patient_id(stem)
+    return stem.strip()
+
+
+def parse_pdl1_percent(value: object) -> float | None:
+    """`0.8` -> 80.0, `50` -> 50.0, `<1%` -> 1.0; unparseable (e.g. 'not tested') -> None.
+
+    A value carrying a percent sign or a comparator is already a percentage;
+    a bare number <= 1 is a fraction (`shortcut: no comma decimals, add if a
+    cohort ships '12,5' style values`).
+    """
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    text = str(value).strip()
+    explicit = any(marker in text for marker in PDL1_MARKERS)
+    try:
+        number = float(text.strip(PDL1_NOISE))
+    except ValueError:
+        return None
+    if not math.isfinite(number):
+        return None
+    if not explicit and number <= PDL1_FRACTION_LIMIT:
+        return number * 100.0
+    return number
+
+
+def pdl1_label(percent: object) -> int | None:
+    """TPS in percent -> 1 at >= 50 %; None when it does not parse."""
+    try:
+        value = float(percent)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return int(value >= PDL1_THRESHOLD)
+
+
+def lcio_pdl1_label(value: object) -> int | None:
+    """`PD-L1 Raw`: `0.8` -> 80 % -> 1, `50` -> 1, `<1%` -> 0."""
+    return pdl1_label(parse_pdl1_percent(value))
+
+
+def binary_label(value: object) -> int | None:
+    """Passthrough for a column that already holds 0/1 (MSK ibor, response, DCB)."""
+    if value is None or value is pd.NA:
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if number not in (0.0, 1.0):
+        return None
+    return int(number)
+
+
+def lcio_ibor_label(value: object) -> int | None:
+    """iCR/iPR -> 1, iSD/iPD/iUPD/iCPD -> 0, anything else dropped."""
+    text = str(value).strip().lower()
+    if text in IBOR_RESPONSE:
+        return 1
+    if text in IBOR_NO_RESPONSE:
+        return 0
+    return None
+
+
+def rome_ibor_label(value: object) -> int | None:
+    """CRF codes: 0 PD, 1 SD -> 0; 2 PR, 3 CR -> 1; 4 not assessed dropped."""
+    try:
+        code = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if code in (2.0, 3.0):
+        return 1
+    if code in (0.0, 1.0):
+        return 0
+    return None
+
+
+def rome_dcb(value: object) -> int:
+    """DCB = duration of response >= 6 months; a missing duration counts as no DCB."""
+    try:
+        months = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(months):
+        return 0
+    return int(months >= DCB_MONTHS)
+
+
+def cap_survival(time_days: float, event: int) -> tuple[float, int]:
+    """3-year horizon: anything beyond the cap is censored, not extrapolated."""
+    if time_days > SURVIVAL_CAP_DAYS:
+        return SURVIVAL_CAP_DAYS, 0
+    return float(time_days), int(event)
+
+
+# --- frame helpers ---------------------------------------------------------
+
+
+def column(frame: pd.DataFrame, name: str) -> str:
+    """The real column name, matched ignoring case and runs of whitespace."""
+
+    def normalise(value: object) -> str:
+        return " ".join(str(value).split()).lower()
+
+    target = normalise(name)
+    for candidate in frame.columns:
+        if normalise(candidate) == target:
+            return str(candidate)
+    raise KeyError(f"no column {name!r} in the clinical table, it has {list(frame.columns)}")
+
+
+def read_clinical(path: Path, sheet: str = "Sheet1") -> pd.DataFrame:
+    if path.suffix.lower() == ".xlsx":
+        return pd.read_excel(path, sheet_name=sheet)
+    return pd.read_csv(path, low_memory=False)
+
+
+def binary_endpoint(name: str, values: pd.Series) -> pd.DataFrame:
+    """0/1 endpoint frame with the rows that have no value dropped."""
+    usable = values.dropna()
+    return pd.DataFrame({name: usable.astype("int64")})
+
+
+def survival_endpoint(time: pd.Series, event: pd.Series) -> pd.DataFrame:
+    """Capped (time, event) frame; incomplete, negative and non 0/1 rows dropped."""
+    frame = pd.DataFrame(
+        {
+            "os_time_days": pd.to_numeric(time, errors="coerce"),
+            "os_event": pd.to_numeric(event, errors="coerce"),
+        }
+    ).dropna()
+    frame = frame.loc[(frame["os_time_days"] > 0) & frame["os_event"].isin([0, 1])]
+    capped = [
+        cap_survival(days, int(flag))
+        for days, flag in zip(frame["os_time_days"], frame["os_event"])
+    ]
+    return pd.DataFrame(
+        {
+            "os_time_days": pd.Series(
+                [days for days, _ in capped], index=frame.index, dtype="float64"
+            ),
+            "os_event": pd.Series(
+                [flag for _, flag in capped], index=frame.index, dtype="int64"
+            ),
+        }
+    )
+
+
+def finish(source: pd.DataFrame, key: str, endpoint: pd.DataFrame) -> pd.DataFrame:
+    """Every source column plus the encoded endpoint, one row per patient_id."""
+    ids = source[key].map(as_patient_id)
+    drop = [name for name in (*endpoint.columns, JOIN_COLUMN) if name in source.columns]
+    frame = source.drop(columns=drop).join(endpoint, how="inner")
+    frame[JOIN_COLUMN] = ids.loc[frame.index]
+    frame = frame.loc[frame[JOIN_COLUMN] != ""]
+    if (duplicates := int(frame[JOIN_COLUMN].duplicated().sum())) > 0:
+        logging.warning(f"{key}: {duplicates} duplicate patient row(s) dropped")
+        frame = frame.loc[~frame[JOIN_COLUMN].duplicated()]
+    return frame
+
+
+# --- clinical tables -------------------------------------------------------
+
+
+def export_csv(root: Path, name: str, sheet: str, overwrite: bool) -> Path:
+    """xlsx -> csv once, so the task configs point at plain csv files."""
+    target = root / name
+    source = (root / name).with_suffix(".xlsx")
+    if target.is_file() and not overwrite:
+        return target
+    if not source.is_file():
+        logging.warning(f"{root.name}: no {source.name}, keeping {target.name}")
+        return target
+    read_clinical(source, sheet).to_csv(target, index=False)
+    logging.info(f"{root.name}: {source.name}[{sheet}] -> {target.name}")
+    return target
+
+
+def clinical_path(root: Path, dataset: str, override: Path | None) -> Path:
+    """The cohort's raw clinical table; guesses must be fixed with --clinical."""
+    if override is not None:
+        if not override.is_file():
+            raise FileNotFoundError(f"{dataset}: --clinical {override} is not a file")
+        return override
+    stem = CLINICAL_STEMS[dataset]
+    for extension in CLINICAL_EXTENSIONS:
+        if (candidate := root / f"{stem}{extension}").is_file():
+            return candidate
+    candidates = sorted(
+        path
+        for directory in (root, root / "LABELS")
+        if directory.is_dir()
+        for path in directory.iterdir()
+        if path.suffix.lower() in CLINICAL_EXTENSIONS and path.stem not in NON_CLINICAL
+    )
+    if len(candidates) == 1:
+        logging.info(f"{dataset}: clinical table guessed as {candidates[0].name}")
+        return candidates[0]
+    raise FileNotFoundError(
+        f"{dataset}: no clinical table at {root / stem}.* and "
+        f"{len(candidates)} candidate(s) {[path.name for path in candidates]}; "
+        f"pass --clinical {dataset}=<path>"
+    )
+
+
+# --- scan/mask pairing per cohort ------------------------------------------
+
+
+def paired_scans(scan_root: Path, mask_root: Path) -> list[Pair]:
+    """(stem, scan, mask) for every scan with a `<seg><stem>.nii.gz` mask."""
+    scans = {
+        path.name[: -len(SCAN_SUFFIX)]: path
+        for path in index_files(scan_root, SCAN_SUFFIX)
+    }
+    pairs: list[Pair] = []
+    skipped = 0
+    for mask in index_files(mask_root, SCAN_SUFFIX):
+        stem = mask.name[: -len(SCAN_SUFFIX)].removeprefix(SEG_PREFIX)
+        scan = scans.pop(stem, None)
+        if scan is None:
+            skipped += 1  # LCIO ships `seg<stem>p/s` re-segmentations next to the clean one
+            continue
+        pairs.append((stem, scan, mask))
+    logging.info(
+        f"{scan_root.name}: {skipped} mask(s) without a matching scan, "
+        f"{len(scans)} scan(s) without a mask"
+    )
+    return sorted(pairs)
+
+
+def lcio_pairs(root: Path, _write: bool = False, _overwrite: bool = False) -> list[Pair]:
+    """`NIFTI/SEGMENTATIONS/FINAL/seg<stem>` next to `NIFTI/IMAGES/<stem>`."""
+    base = root / "NIFTI"
+    return paired_scans(base / "IMAGES", base / "SEGMENTATIONS" / "FINAL")
+
+
+def mainlc_pairs(root: Path, _write: bool = False, _overwrite: bool = False) -> list[Pair]:
+    """`NIFTI_EC/SEGMENTATIONS/seg<pid>` next to `NIFTI_EC/IMAGES/<pid>`."""
+    base = root / "NIFTI_EC"
+    return paired_scans(base / "IMAGES", base / "SEGMENTATIONS")
+
+
+def nsclc_pairs(root: Path, _write: bool = False, _overwrite: bool = False) -> list[Pair]:
+    """One folder per case, holding `<case>.nii.gz` and `seg<case>_PET.nii.gz`."""
+    base = root / "Nifti"
+    pairs: list[Pair] = []
+    for case in sorted(path for path in base.iterdir() if path.is_dir()):
+        scan = case / f"{case.name}{SCAN_SUFFIX}"
+        mask = case / f"{SEG_PREFIX}{case.name}_PET{SCAN_SUFFIX}"
+        if scan.is_file() and mask.is_file():
+            pairs.append((case.name, scan, mask))
+        else:
+            logging.warning(f"NSCLC-Radiogenomics: {case.name} lacks a scan or a PET mask")
+    return pairs
+
+
+def pd1_pairs(root: Path, _write: bool = False, _overwrite: bool = False) -> list[Pair]:
+    """Only the pre-treatment scans; the `_post` folders are out of scope."""
+    base = root / "IMAGES"
+    pairs: list[Pair] = []
+    for case in sorted(path for path in base.iterdir() if path.is_dir()):
+        if not case.name.endswith("_pre"):
+            continue
+        scan = case / f"{case.name}{SCAN_SUFFIX}"
+        mask = case / f"{case.name}_mask{SCAN_SUFFIX}"
+        if scan.is_file() and mask.is_file():
+            pairs.append((case.name, scan, mask))
+        else:
+            logging.warning(f"PD-1: {case.name} lacks a scan or a mask")
+    return pairs
+
+
+def rome_pairs(root: Path, _write: bool = False, _overwrite: bool = False) -> list[Pair]:
+    """One folder per case: one scan plus a `segmentation.nii.gz` (case varies)."""
+    base = root / "IMAGES"
+    pairs: list[Pair] = []
+    for case in sorted(path for path in base.iterdir() if path.is_dir()):
+        files = sorted(path for path in case.iterdir() if path.name.endswith(SCAN_SUFFIX))
+        masks = [path for path in files if path.name.lower() == ROME_SEGMENTATION]
+        scans = [path for path in files if path.name.lower() != ROME_SEGMENTATION]
+        if len(masks) != 1 or len(scans) != 1:
+            logging.warning(
+                f"Rome: {case.name} holds {len(scans)} scan(s) and {len(masks)} mask(s)"
+            )
+            continue
+        pairs.append((case.name, scans[0], masks[0]))
+    return pairs
+
+
+def mask_labels(mask_path: Path) -> set[int]:
+    """Distinct values of a label map, copied out of the image buffer."""
+    # GetArrayViewFromImage would hand back a view into a buffer that dies with the
+    # temporary image, so the array is copied instead
+    mask = sitk.ReadImage(str(mask_path))
+    return {int(value) for value in np.unique(sitk.GetArrayFromImage(mask))}
+
+
+def filter_msk_mask(mask_path: Path, keep: int, target: Path) -> None:
+    """Keep only the tumour the CRF asks for, on the original grid (no resampling)."""
+    mask = sitk.ReadImage(str(mask_path))
+    values = sitk.GetArrayFromImage(mask)
+    binary = sitk.GetImageFromArray((values == keep).astype(np.uint8))
+    binary.CopyInformation(mask)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    sitk.WriteImage(binary, str(target))
+
+
+def msk_pairs(root: Path, write: bool = False, overwrite: bool = False) -> list[Pair]:
+    """SEGMENTATIONS holds a labelled volume; keep the tumour label_indices.csv names."""
+    labels = pd.read_csv(root / "LABELS" / "label_indices.csv", low_memory=False)
+    keep = {
+        as_patient_id(identifier): int(index)
+        for identifier, index in zip(labels["ID"], labels["Label_Index"])
+    }
+    pairs = [
+        (stem, scan, mask)
+        for stem, scan, mask in paired_scans(root / "IMAGES", root / "SEGMENTATIONS")
+        if as_patient_id(stem) in keep
+    ]
+    wanted = set(keep.values())
+    if not pairs:
+        raise RuntimeError(f"MSK-ICI: no scan matches label_indices.csv under {root}")
+
+    targets: list[Pair] = []
+    binary_only = True
+    for position, (stem, scan, mask) in enumerate(pairs):
+        identifier = as_patient_id(stem)
+        target = root / "npy" / FILTERED_DIR / f"{identifier}{SCAN_SUFFIX}"
+        if position < 5:  # verify the value semantics before trusting the filter
+            values = mask_labels(mask)
+            if min(values) < 0 or max(values) > MAX_MASK_LABEL:
+                raise RuntimeError(
+                    f"MSK-ICI: {mask.name} holds values {sorted(values)}, so it is not a "
+                    "label map; stopping instead of guessing"
+                )
+            if keep[identifier] not in values:
+                logging.warning(
+                    f"MSK-ICI: {mask.name} does not hold label index {keep[identifier]} "
+                    f"(values {sorted(values)})"
+                )
+            binary_only = binary_only and not (values - {0, 1})
+        if write and (overwrite or not target.is_file()):
+            filter_msk_mask(mask, keep[identifier], target)
+        targets.append((stem, scan, target))
+
+    if binary_only and len(wanted) > 1:
+        raise RuntimeError(
+            "MSK-ICI: the masks hold only value 1 while label_indices.csv declares "
+            f"{sorted(wanted)}; the mask values are not the CRF indices, stopping"
+        )
+    return targets
+
+
+PAIRINGS: dict[str, Pairing] = {
+    "LCIO": lcio_pairs,
+    "MainLC": mainlc_pairs,
+    "NSCLC-Radiogenomics": nsclc_pairs,
+    "MSK-ICI": msk_pairs,
+    "PD-1": pd1_pairs,
+    "Rome": rome_pairs,
+}
+
+
+def build_jobs(dataset: str, out: Path, pairs: Sequence[Pair]) -> list[Job]:
+    """One Job per pair, with the npy layout the eval tasks read back."""
+    jobs = []
+    for stem, scan, mask in pairs:
+        patient = patient_id(dataset, stem)
+        jobs.append(
+            Job(
+                batch=dataset,
+                patient_id=patient,
+                stem=stem,
+                scan_path=scan,
+                mask_path=mask,
+                img_path=out / IMAGES_DIR / patient / f"{stem}.npy",
+                seg_path=out / SEGMENTATIONS_DIR / patient / f"{stem}_mask.npy",
+            )
+        )
+    return jobs
+
+
+# --- label builders, one per (cohort, task) --------------------------------
+
+
+def lcio_ibor_binary(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    values = source[column(source, LCIO_IBOR)].map(lcio_ibor_label)
+    return finish(source, column(source, LCIO_STUDY_ID), binary_endpoint("ibor", values))
+
+
+def lcio_response_3m(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    values = source[column(source, LCIO_RESPONSE_3M)].map(binary_label)
+    return finish(
+        source, column(source, LCIO_STUDY_ID), binary_endpoint("response_3m", values)
+    )
+
+
+def lcio_dcb(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    values = source[column(source, LCIO_DCB)].map(binary_label)
+    return finish(source, column(source, LCIO_STUDY_ID), binary_endpoint("dcb", values))
+
+
+def lcio_pdl1(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    values = source[column(source, LCIO_PDL1)].map(lcio_pdl1_label)
+    return finish(
+        source, column(source, LCIO_STUDY_ID), binary_endpoint("pdl1_tps50", values)
+    )
+
+
+def mainlc_pdl1(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    scores = pd.to_numeric(source[column(source, MAINLC_PDL1)], errors="coerce")
+    values = scores.map(pdl1_label)
+    return finish(
+        source, column(source, MAINLC_CARE_ID), binary_endpoint("pdl1_tps50", values)
+    )
+
+
+def mainlc_os_3y(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    time = pd.to_numeric(source[column(source, MAINLC_SURVIVAL_TIME)], errors="coerce")
+    event = pd.to_numeric(source[column(source, MAINLC_DEAD)], errors="coerce")
+    return finish(
+        source, column(source, MAINLC_CARE_ID), survival_endpoint(time, event)
+    )
+
+
+def nsclc_os_3y(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    dead = source[column(source, NSCLC_STATUS)].astype(str).str.strip().str.lower()
+    event = (dead == "dead").astype("int64")
+    death_days = pd.to_numeric(source[column(source, NSCLC_DEATH_DAYS)], errors="coerce")
+    alive_days = (
+        pd.to_datetime(
+            source[column(source, NSCLC_LAST_ALIVE)], errors="coerce", format="mixed"
+        )
+        - pd.to_datetime(
+            source[column(source, NSCLC_CT_DATE)], errors="coerce", format="mixed"
+        )
+    ).dt.days
+    time = pd.Series(np.where(event == 1, death_days, alive_days), index=source.index)
+    return finish(source, column(source, NSCLC_CASE_ID), survival_endpoint(time, event))
+
+
+def msk_ibor_binary(root: Path, _source: pd.DataFrame) -> pd.DataFrame:
+    source = pd.read_csv(root / MSK_IBOR_FILE, low_memory=False)
+    values = source[column(source, MSK_IBOR)].map(binary_label)
+    return finish(source, column(source, MSK_IBOR_PID), binary_endpoint("ibor", values))
+
+
+def msk_pdl1(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    """One row per patient; the key is the middle id of `dicom_path`, not de_i_id."""
+    scores = pd.to_numeric(source[column(source, MSK_PDL1)], errors="coerce")
+    values = scores.map(pdl1_label)
+    keys = source[column(source, MSK_DICOM_PATH)].map(msk_dicom_patient_id)
+    frame = source.loc[keys.notna()].copy()
+    frame[JOIN_COLUMN] = keys.loc[keys.notna()]
+    return finish(frame, JOIN_COLUMN, binary_endpoint("pdl1_tps50", values.loc[keys.notna()]))
+
+
+def pd1_response_3m(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    values = source[column(source, PD1_RESPONSE)].map(binary_label)
+    return finish(
+        source, column(source, PD1_PATIENT_ID), binary_endpoint("response_3m", values)
+    )
+
+
+def rome_ibor_binary(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    values = source[column(source, ROME_IBOR)].map(rome_ibor_label)
+    return finish(source, column(source, ROME_STUDY_ID), binary_endpoint("ibor", values))
+
+
+def rome_dcb_rule(root: Path, source: pd.DataFrame) -> pd.DataFrame:
+    values = source[column(source, ROME_RESPONSE)].map(rome_dcb)
+    return finish(source, column(source, ROME_STUDY_ID), binary_endpoint("dcb", values))
+
+
+LABEL_BUILDERS: dict[tuple[str, str], LabelBuilder] = {
+    ("LCIO", "ibor_binary"): lcio_ibor_binary,
+    ("LCIO", "response_3m"): lcio_response_3m,
+    ("LCIO", "dcb"): lcio_dcb,
+    ("LCIO", "pdl1"): lcio_pdl1,
+    ("MainLC", "pdl1"): mainlc_pdl1,
+    ("MainLC", "os_3y"): mainlc_os_3y,
+    ("NSCLC-Radiogenomics", "os_3y"): nsclc_os_3y,
+    ("MSK-ICI", "ibor_binary"): msk_ibor_binary,
+    ("MSK-ICI", "pdl1"): msk_pdl1,
+    ("PD-1", "response_3m"): pd1_response_3m,
+    ("Rome", "ibor_binary"): rome_ibor_binary,
+    ("Rome", "dcb"): rome_dcb_rule,
+}
+
+ENDPOINT_COLUMNS: dict[str, tuple[str, ...]] = {
+    "ibor_binary": ("ibor",),
+    "response_3m": ("response_3m",),
+    "dcb": ("dcb",),
+    "pdl1": ("pdl1_tps50",),
+    "os_3y": ("os_event", "os_time_days"),
+}
+
+
+# --- pipeline --------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Options:
+    data_root: Path
+    datasets: tuple[str, ...]
+    workers: int = 8
+    overwrite: bool = False
+    check: bool = False
+    labels_only: bool = False
+    clinical: tuple[tuple[str, Path], ...] = ()
+
+    @property
+    def write(self) -> bool:
+        return not self.check
+
+
+def finalise_table(
+    table_path: Path, frame: pd.DataFrame | None, write: bool
+) -> pd.DataFrame | None:
+    """`label` -> `component`, so a clinical `label` column cannot break the join."""
+    if frame is None:
+        if not table_path.is_file():
+            return None
+        frame = pd.read_parquet(table_path)
+    if "label" not in frame.columns:
+        return frame
+    frame = frame.rename(columns={"label": COMPONENT_COLUMN})
+    if write:
+        frame.to_parquet(table_path, index=False)
+    return frame
+
+
+def emit_labels(
+    name: str,
+    root: Path,
+    labels: dict[str, pd.DataFrame],
+    table: pd.DataFrame | None,
+    write: bool,
+) -> None:
+    for task, frame in labels.items():
+        label, *_ = ENDPOINT_COLUMNS[task]
+        detail = (
+            f"{int(frame['os_event'].sum())} events"
+            if task == "os_3y"
+            else f"{int(frame[label].sum())} positive"
+        )
+        logging.info(f"{name}/{task}: {len(frame)} patients, {detail}")
+        if table is not None:
+            shared = sorted((set(table.columns) & set(frame.columns)) - {JOIN_COLUMN})
+            if shared:
+                raise ValueError(
+                    f"{name}/{task}: column(s) {shared} are in both {TABLE_NAME} "
+                    f"and the labels; rename one of them"
+                )
+        else:
+            logging.warning(f"{name}/{task}: no {TABLE_NAME}, label columns not checked")
+        if write:
+            path = root / LABELS_DIR / f"{task}.csv"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            frame.to_csv(path, index=False)
+
+
+def prepare_cohort(name: str, options: Options) -> None:
+    root = options.data_root / name
+    if not root.is_dir():
+        logging.warning(f"{name}: no directory at {root}, skipping")
+        return
+    out = root / "npy"
+    table_path = root / TABLE_NAME
+    overrides = dict(options.clinical)
+
+    if options.write and name in XLSX_TABLES:
+        export_csv(root, *XLSX_TABLES[name], overwrite=options.overwrite)
+
+    table = None
+    if not options.labels_only:
+        jobs = build_jobs(name, out, PAIRINGS[name](root, options.write, options.overwrite))
+        logging.info(f"{name}: {len(jobs)} scan+mask pairs -> {out}")
+        if options.write:
+            table = run(jobs, out, table_path, options.workers, options.overwrite)
+    table = finalise_table(table_path, table, options.write)
+
+    try:
+        source_path = clinical_path(root, name, overrides.get(name))
+        source = read_clinical(source_path, CLINICAL_SHEETS.get(name, "Sheet1"))
+    except FileNotFoundError as error:
+        if not options.check:
+            raise
+        logging.error(str(error))
+        return
+    logging.info(f"{name}: {len(source)} clinical rows from {source_path.name}")
+    labels = {
+        task: build(root, source)
+        for (dataset, task), build in LABEL_BUILDERS.items()
+        if dataset == name
+    }
+    emit_labels(name, root, labels, table, options.write)
+
+
+def resolve_datasets(names: Sequence[str] | None) -> tuple[str, ...]:
+    if not names or ALL in names:
+        return DATASETS
+    return tuple(name for name in DATASETS if name in set(names))
+
+
+def parse_overrides(entries: Sequence[str]) -> tuple[tuple[str, Path], ...]:
+    overrides = {}
+    for entry in entries:
+        dataset, _, path = entry.partition("=")
+        if dataset not in DATASETS or not path:
+            raise SystemExit(
+                f"--clinical wants DATASET=PATH with DATASET one of {list(DATASETS)}, "
+                f"got {entry!r}"
+            )
+        overrides[dataset] = Path(path)
+    return tuple(overrides.items())
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    parser.add_argument(
+        "--dataset",
+        action="append",
+        choices=[*DATASETS, ALL],
+        default=None,
+        help="cohort to prepare, repeatable (default: all)",
+    )
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--check", action="store_true", help="report only, write nothing")
+    parser.add_argument(
+        "--labels-only", action="store_true", help="skip the npy preprocessing"
+    )
+    parser.add_argument(
+        "--clinical",
+        action="append",
+        default=[],
+        metavar="DATASET=PATH",
+        help="override a clinical table the defaults cannot find",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    """Preprocess each cohort, then write its component table and label csvs."""
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    args = parse_args()
+    options = Options(
+        data_root=args.data_root,
+        datasets=resolve_datasets(args.dataset),
+        workers=args.workers,
+        overwrite=args.overwrite,
+        check=args.check,
+        labels_only=args.labels_only,
+        clinical=parse_overrides(args.clinical),
+    )
+    logging.info(
+        f"datasets={list(options.datasets)}, workers={options.workers}, "
+        f"check={options.check}, labels_only={options.labels_only}"
+    )
+    for name in options.datasets:
+        prepare_cohort(name, options)
+
+
+if __name__ == "__main__":
+    main()
