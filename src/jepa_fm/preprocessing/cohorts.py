@@ -51,7 +51,10 @@ PDL1_MARKERS = ("%", "<", ">", "=", "≥")
 PDL1_NOISE = " \t\r\n%<>=≥"
 DCB_MONTHS = 6.0
 PD1_ID = "PD-1-Lung-{:05d}"
-PD1_CRF_ID = re.compile(r"^PD-1-Lung-0*(\d+)$")
+PD1_CRF_PREFIX = re.compile(r"PD-1-Lung-", re.IGNORECASE)
+PD1_DIGITS = re.compile(r"(\d+)")
+# the CRF decorates ids: `12*`, `12 (baseline)`; only a trailing annotation goes
+ID_NOISE = re.compile(r"(?:\s*\*+|\s*\([^()]*\))+$")
 MSK_DICOM_ID = re.compile(r"/mskmind_lung/(\d+)")
 
 LCIO_IBOR = "iBOR"
@@ -113,14 +116,18 @@ LabelBuilder = Callable[[Path, pd.DataFrame], pd.DataFrame]
 
 
 def as_patient_id(value: object) -> str:
-    """Int ids (`190310`, `190310.0`) -> '190310'; anything else stripped as text."""
+    """Int ids (`190310`, `190310.0`) -> '190310'; text keeps its id, decoration dropped.
+
+    The CRF annotates cells (`12*`, `12 (baseline)`) and pads them with spaces, so
+    only the surrounding noise is removed; the id itself is never rewritten.
+    """
     if isinstance(value, Integral):
         return str(int(value))
     if isinstance(value, float):
         if math.isnan(value):
             return ""
         return str(int(value)) if value.is_integer() else str(value)
-    return str(value).strip()
+    return ID_NOISE.sub("", str(value).strip()).strip()
 
 
 def match_id(value: object) -> str:
@@ -136,13 +143,19 @@ def match_id(value: object) -> str:
 
 
 def pd1_patient_id(value: object) -> str:
-    """`1_pre` / `1_pre_mask.nii.gz` / `PD-1-Lung-00001` -> `PD-1-Lung-00001`."""
-    stem = Path(str(value).strip()).name
+    """`1_pre` / `1_pre_mask.nii.gz` / `PD-1-Lung-00001*` -> `PD-1-Lung-00001`.
+
+    The CRF `Patient ID` column mixes bare scan numbers with annotated ids, so the
+    digits are taken by regex after dropping the `PD-1-Lung-` prefix (which holds
+    a `1` of its own).
+    """
+    stem = PD1_CRF_PREFIX.sub("", Path(str(value).strip()).name)
     for suffix in (SCAN_SUFFIX, ".nii"):
         stem = stem.removesuffix(suffix)
-    if (match := PD1_CRF_ID.match(stem)) is not None:
-        return PD1_ID.format(int(match.group(1)))
-    return PD1_ID.format(int(stem.split("_")[0]))
+    match = PD1_DIGITS.search(stem)
+    if match is None:
+        raise ValueError(f"PD-1: no digits in the patient id {value!r}")
+    return PD1_ID.format(int(match.group(1)))
 
 
 def msk_dicom_patient_id(value: object) -> str | None:
