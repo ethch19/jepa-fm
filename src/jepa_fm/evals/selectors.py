@@ -184,14 +184,15 @@ def _redundancy(corr: np.ndarray, threshold: float) -> np.ndarray:
 
 
 def _target_correlation(x: np.ndarray, values: np.ndarray, kind: SelectorKind) -> np.ndarray:
+    """One correlation per column, i.e. the last row of the joined matrix without itself"""
+    labels = np.ravel(values)
     if kind is SelectorKind.KENDALL:
-        scores = [kendalltau(x[:, j], values).statistic for j in range(x.shape[1])]
-    elif kind is SelectorKind.SPEARMAN:
-        scores = list(spearmanr(x, values, axis=0).statistic[:-1])
+        scores = [kendalltau(x[:, j], labels).statistic for j in range(x.shape[1])]
     else:
-        joined = np.corrcoef(np.column_stack([x, values]), rowvar=False)
-        scores = list(joined[-1, :-1])
-    return np.asarray(scores, dtype=np.float64)
+        joined = np.column_stack([x, labels])
+        corr = _spearman_matrix(joined) if kind is SelectorKind.SPEARMAN else _pearson_matrix(joined)
+        scores = corr[-1, :-1]
+    return np.ravel(np.asarray(scores, dtype=np.float64))
 
 
 class _Correlation(_ColumnSelector):
