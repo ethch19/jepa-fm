@@ -8,11 +8,7 @@ selectors: # keys each selector reads; any other key is ignored
   none: {}
   pearson: {threshold: 0.95} # threshold
   spearman: {threshold: 0.95} # threshold
-  kendall: {threshold: 0.8} # threshold
   pca: {n_components: 25} # n_components
-  lasso: {C: 0.5} # C (label) or alpha (survival), l1_ratio; a list runs an inner CV search
-  elasticnet: {C: 0.5, l1_ratio: 0.5} # C (label) or alpha (survival), l1_ratio; a list runs an inner CV search
-  boruta: {max_iter: 100} # max_iter
   rfe: {} # n_features (default max_features), step
 models: # keys each model reads; any other key is ignored
   knn: {n_neighbors: 15} # n_neighbors (weights is fixed to uniform)
