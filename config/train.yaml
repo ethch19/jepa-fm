@@ -1,5 +1,6 @@
 defaults:
   - model: convnextv2_huge_3d
+  - evals/probe@evals.linear_probe: default
   - _self_
 
 experiment: jepa-fm-pretrain
@@ -11,7 +12,7 @@ evals:
   config_dir: config/evals/tasks
   tasks: [] # empty = every yaml within /tasks
   checkpoints: 3 # 1 = the last checkpoint, n = the last n, "all"
-  stats: {n_boot: 1000, n_perm: 1000, seed: 123}
+  stats: {n_boot: 1000, seed: 123}
 
 model:
   drop_path_rate: 0.05 # ramped linearly from 0 to specified rate, runs every forward pass

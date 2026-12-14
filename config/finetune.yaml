@@ -1,5 +1,6 @@
 defaults:
   - model: adaptivecl_resnet50_3d
+  - evals/probe@evals.linear_probe: default
   - _self_
 
 experiment: jepa-fm-finetune
@@ -11,7 +12,7 @@ evals:
   config_dir: config/evals/tasks
   tasks: [] # empty = every yaml within /tasks
   checkpoints: 3 # 1 = the last checkpoint, n = the last n, "all"
-  stats: {n_boot: 1000, n_perm: 1000, seed: 123}
+  stats: {n_boot: 1000, seed: 123}
 
 model:
   method: full

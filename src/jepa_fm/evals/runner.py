@@ -25,9 +25,18 @@ from jepa_fm.evals.extract import (
     write_cache,
 )
 from jepa_fm.evals.ingest import build_frame
+from jepa_fm.evals.linear import ProbeConfig, probe_config, run_probe_task
+from jepa_fm.evals.report import (
+    eval_run,
+    log_results,
+    report_dir,
+    report_task,
+    splits_dir,
+    write_results,
+)
 from jepa_fm.evals.tasks import DatasetSpec, Endpoint, TaskSpec, load_tasks
 from jepa_fm.runtime.config import EvalsConfig
-from jepa_fm.runtime.lejepa import AMP_DTYPE, git_sha, mirror_mlflow_env
+from jepa_fm.runtime.lejepa import AMP_DTYPE, git_sha
 
 REPO = Path(__file__).parents[3]
 
@@ -41,6 +50,14 @@ class ExtractionConfig:
     amp: str | None = None
     device: str = "cpu"
     recompute_cache: bool = False
+    mlflow_experiment: str = "jepa-fm-eval"
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    summary: pd.DataFrame
+    probe: pd.DataFrame
+    out_dir: Path
 
 
 def evaluate(
@@ -48,9 +65,9 @@ def evaluate(
     tasks: Sequence[TaskSpec],
     evals: EvalsConfig,
     extractor_factory: Callable[..., FeatureExtractor] = build_extractor,
-) -> tuple[pd.DataFrame, Path]:
+) -> Evaluation:
     cache_dir = _cache_dir(evals)
-    split_dir = _resolved(evals.split_dir) if evals.split_dir else cache_dir / "splits"
+    split_dir = _resolved(evals.split_dir) if evals.split_dir else splits_dir(cache_dir)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp = "bf16" if device.type == "cuda" else None
     cfg = ExtractionConfig(
@@ -61,6 +78,7 @@ def evaluate(
         amp=amp,
         device=device.type,
         recompute_cache=evals.recompute_cache,
+        mlflow_experiment=evals.mlflow_experiment,
     )
 
     net, data_cfg, model_target = load_encoder(ckpt, device)
@@ -68,10 +86,10 @@ def evaluate(
         net, device, AMP_DTYPE if amp else None, evals.batch_size, evals.num_workers
     )
     stat = ckpt.stat()
-    summary, _ = run_tasks(
+    frame = run_stages(
         tasks,
-        extractor,
         cfg,
+        extractor,
         {
             "ckpt": str(ckpt),
             "ckpt_size": stat.st_size,
@@ -80,8 +98,14 @@ def evaluate(
             "voxel_format": data_cfg["voxel_format"],
             "model_target": model_target,
         },
+        probe_config(evals),
     )
-    return summary, split_dir
+    extract = frame["stage"] == "extract"
+    return Evaluation(
+        summary=frame[extract].reset_index(drop=True),
+        probe=frame[~extract].reset_index(drop=True),
+        out_dir=report_dir(cache_dir),
+    )
 
 
 def run_tasks(
@@ -131,6 +155,7 @@ def run_tasks(
             splits = cast(pd.Series, cohort.frame["split"])
             rows.append(
                 {
+                    "stage": "extract",
                     "task": task.name,
                     "dataset": cohort.name,
                     "role": str(cohort.role),
@@ -142,6 +167,43 @@ def run_tasks(
                 }
             )
     return pd.DataFrame(rows), cohorts
+
+
+def run_stages(
+    tasks: Sequence[TaskSpec],
+    cfg: ExtractionConfig,
+    extractor: FeatureExtractor,
+    expected: Mapping[str, object],
+    probe_cfg: ProbeConfig | None = None,
+) -> pd.DataFrame:
+    """Extraction, then the probe over the in-memory cohorts it just built."""
+    summary, cohorts = run_tasks(tasks, extractor, cfg, expected)
+    if probe_cfg is None:
+        return summary
+
+    out_dir = report_dir(cfg.cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    frames: list[pd.DataFrame] = []
+    winners: list[pd.DataFrame] = []
+    cursor = 0
+    for task in tasks:
+        names = summary.loc[summary["task"] == task.name, "dataset"].tolist()
+        task_cohorts = cohorts[cursor : cursor + len(names)]
+        cursor += len(names)
+        frame, winner = report_task(
+            run_probe_task(task, task_cohorts, probe_cfg),
+            task.name,
+            out_dir,
+            probe_cfg.max_survival_days,
+        )
+        frames.append(frame.assign(ckpt=str(expected["ckpt"])))
+        winners.append(winner)
+    results = pd.concat(frames, ignore_index=True)
+    best = pd.concat(winners, ignore_index=True)
+    write_results(results, out_dir, "probe_results")
+    write_results(best, out_dir, "best")
+    print(best.to_string(index=False))
+    return pd.concat([summary, results], ignore_index=True)
 
 
 def _features(
@@ -222,32 +284,14 @@ def epoch_of(ckpt: Path) -> int | None:
 
 
 def log_summary(
-    experiment: str,
     ckpt: Path,
     summary: pd.DataFrame,
-    artifacts: Sequence[Path] = (),
-    nested: bool = False,
 ) -> None:
-    if not nested:
-        mirror_mlflow_env()
-        mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", "mlruns"))
-        mlflow.set_experiment(experiment)
-    with mlflow.start_run(run_name=f"eval-{ckpt.stem}", nested=nested):
-        epoch = epoch_of(ckpt)
-        mlflow.set_tags({"ckpt": str(ckpt)} | ({} if epoch is None else {"epoch": str(epoch)}))
-        mlflow.log_param("n_datasets", len(summary))
-        mlflow.log_dict({"datasets": summary.to_dict("records")}, "datasets.json")
-        for path in artifacts:
-            mlflow.log_artifact(str(path), artifact_path=path.stem)
-
-
-def split_files(split_dir: Path, tasks: Sequence[TaskSpec]) -> list[Path]:
-    return [
-        path
-        for name in dict.fromkeys(task.name for task in tasks)
-        for path in (split_dir / f"{name}.parquet", split_dir / f"{name}.json")
-        if path.is_file()
-    ]
+    """The extraction stage's own record, into the run the caller opened."""
+    epoch = epoch_of(ckpt)
+    mlflow.set_tags({"ckpt": str(ckpt)} | ({} if epoch is None else {"epoch": str(epoch)}))
+    mlflow.log_param("n_datasets", len(summary))
+    mlflow.log_dict({"datasets": summary.to_dict("records")}, "datasets.json")
 
 
 def load_evals_tasks(evals: EvalsConfig) -> list[TaskSpec]:
@@ -272,10 +316,9 @@ def _cache_dir(evals: EvalsConfig) -> Path:
     return Path(root).expanduser() / "embeddings"
 
 
-@hydra.main(version_base=None, config_path=str(REPO / "config" / "evals"), config_name="eval")
-def main(cfg: DictConfig) -> None:
-    load_dotenv(REPO / ".env")
-    evals = EvalsConfig(
+def evals_config(cfg: DictConfig) -> EvalsConfig:
+    block = cfg.get("linear_probe")
+    return EvalsConfig(
         enabled=True,
         config_dir=cfg.config_dir,
         tasks=list(cfg.tasks),
@@ -287,7 +330,14 @@ def main(cfg: DictConfig) -> None:
         recompute_cache=cfg.recompute_cache,
         mlflow_experiment=cfg.mlflow_experiment,
         stats=dict(cfg.stats),
+        linear_probe=dict(block) if block is not None else None,
     )
+
+
+@hydra.main(version_base=None, config_path=str(REPO / "config" / "evals"), config_name="eval")
+def main(cfg: DictConfig) -> None:
+    load_dotenv(REPO / ".env")
+    evals = evals_config(cfg)
     tasks = load_evals_tasks(evals)
     if not tasks:
         raise ValueError(f"no task file in {_resolved(evals.config_dir)}")
@@ -302,15 +352,13 @@ def main(cfg: DictConfig) -> None:
         )
 
     for chosen in select_checkpoints(saved, evals.checkpoints):
-        summary, split_dir = evaluate(chosen, tasks, evals)
+        result = evaluate(chosen, tasks, evals)
         print(f"ckpt={chosen.name}")
-        print(summary.to_string(index=False))
-        log_summary(
-            evals.mlflow_experiment,
-            chosen,
-            summary,
-            split_files(split_dir, tasks),
-        )
+        print(result.summary.to_string(index=False))
+        with eval_run(evals.mlflow_experiment, f"eval-{chosen.stem}"):
+            log_summary(chosen, result.summary)
+            if not result.probe.empty:
+                log_results(result.probe, result.out_dir)
 
 
 if __name__ == "__main__":

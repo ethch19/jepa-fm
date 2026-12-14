@@ -7,11 +7,7 @@ run_name: lejepa
 seed: 123
 
 evals:
-  enabled: true
-  config_dir: config/evals/tasks
-  tasks: [] # empty = every yaml within /tasks
-  checkpoints: 3 # 1 = the last checkpoint, n = the last n, "all"
-  stats: {n_boot: 1000, n_perm: 1000, seed: 123}
+  enabled: false
 
 model:
   drop_path_rate: 0.05 # ramped linearly from 0 to specified rate, runs every forward pass

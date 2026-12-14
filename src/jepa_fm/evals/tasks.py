@@ -33,6 +33,7 @@ def canonical_label(value: object) -> str | float:
 
 
 class Endpoint(ABC):
+    """Config/Schema parsed from task yaml. Not used directly by models"""
     kind: ClassVar[EndpointKind]
 
     @property

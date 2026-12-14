@@ -1,0 +1,31 @@
+var_eps: 1.0e-8 # drop features with variance <= var_eps (train rows)
+cv_folds: 5 # stratified group k-fold over pooled dev rows; 1 = the persisted train/val split
+max_survival_days: 1095
+fold_seed: 123
+only: [] # specify to run specific combinations, e.g. ["pearson:ridge", "none:logreg"]. leave empty for all.
+max_features: 15
+selectors:
+  none: {}
+  pearson: {threshold: 0.95}
+  spearman: {threshold: 0.95}
+  kendall: {threshold: 0.95}
+  pca: {n_components: 15}
+  lasso: {C: 0.5}
+  elasticnet: {C: 0.5, l1_ratio: 0.5}
+  boruta: {max_iter: 100}
+  rfe: {}
+models:
+  knn: {n_neighbors: 15}
+  gnb: {}
+  logreg: {}
+  ridge: {C: 1.0}
+  lasso: {C: 0.1}
+  elasticnet: {C: 0.1, l1_ratio: 0.5}
+  pls: {n_components: 8}
+  rf: {n_estimators: 500, min_samples_leaf: 3}
+  xgb: {n_estimators: 500, max_depth: 3, learning_rate: 0.05}
+  svm_linear: {C: 1.0}
+  svm_rbf: {C: 1.0}
+survival_models:
+  cox: {alpha: 1.0}
+  coxnet: {alpha: 0.01, l1_ratio: 0.5}

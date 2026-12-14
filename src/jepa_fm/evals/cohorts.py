@@ -27,6 +27,8 @@ def pooled(
     features: list[np.ndarray] = []
     frames: list[pd.DataFrame] = []
     for cohort in cohorts:
+        if cohort.role is not DatasetRole.POOLED:
+            continue
         mask = (cohort.frame["split"] == split).to_numpy()
         if mask.any():
             features.append(cohort.features[mask])
@@ -53,7 +55,9 @@ def load_cohorts(
             raise RuntimeError(f"{task.name}: no usable cache for {spec.name}: {reason}")
         features[spec.name] = load_features(npz)[0]
         frames[spec.name] = load_labels(labels_path)
-    return build_cohorts(task, frames, features, split_dir or Path(cache_dir) / "splits")
+    return build_cohorts(
+        task, frames, features, split_dir or Path(cache_dir).parent / "eval" / "splits"
+    )
 
 
 def build_cohorts(
