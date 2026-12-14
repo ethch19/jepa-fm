@@ -38,6 +38,7 @@ FILTERED_DIR = "_filtered"
 SCAN_SUFFIX = ".nii.gz"
 SEG_PREFIX = "seg"
 ROME_SEGMENTATION = "segmentation.nii.gz"
+ROME_MASK_STEM = ROME_SEGMENTATION.removesuffix(SCAN_SUFFIX)
 MAX_MASK_LABEL = 64  # a label map, not an intensity volume
 JOIN_COLUMN = "patient_id"
 # utils.process calls the component index `label`; MSK-ICI ships a clinical
@@ -47,8 +48,10 @@ COMPONENT_COLUMN = "component"
 SURVIVAL_CAP_DAYS = 1095.0
 PDL1_THRESHOLD = 50.0
 PDL1_FRACTION_LIMIT = 1.0
-PDL1_MARKERS = ("%", "<", ">", "=", "≥")
-PDL1_NOISE = " \t\r\n%<>=≥"
+# `<1%` / `>99%` keep the number as written, the comparator is not a bound
+PDL1_LEAD = re.compile(r"^[<>≥≤]?\s*(\d+(?:\.\d+)?)")
+PDL1_SPREAD = re.compile(r"^[<>≥≤]?\s*(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)$")
+LCIO_NOT_ASSESSABLE = ("NOT POSSIBLE", "INSUFFICIENT", "AWAITED")
 DCB_MONTHS = 6.0
 PD1_ID = "PD-1-Lung-{:05d}"
 PD1_CRF_PREFIX = re.compile(r"PD-1-Lung-", re.IGNORECASE)
@@ -173,26 +176,23 @@ def patient_id(dataset: str, stem: str) -> str:
     return stem.strip()
 
 
-def parse_pdl1_percent(value: object) -> float | None:
-    """`0.8` -> 80.0, `50` -> 50.0, `<1%` -> 1.0; unparseable (e.g. 'not tested') -> None.
+def mainlc_pdl1_percent(value: object) -> float | None:
+    """`PD-L1 % (total)`: already a percentage, so `1` is 1 % and is not rescaled.
 
-    A value carrying a percent sign or a comparator is already a percentage;
-    a bare number <= 1 is a fraction (`shortcut: no comma decimals, add if a
-    cohort ships '12,5' style values`).
+    The column carries a stray `%`, a comparator (`<1%`, `>99%`) or a note
+    (`0(skin met)`), so the leading number wins; `10-20%` becomes its midpoint
+    and an ambiguous `0/50%` drops.
     """
     if value is None or value is pd.NA or value is pd.NaT:
         return None
     text = str(value).strip()
-    explicit = any(marker in text for marker in PDL1_MARKERS)
-    try:
-        number = float(text.strip(PDL1_NOISE))
-    except ValueError:
+    if "/" in text:  # `0/50%`: two readings, neither defensible
         return None
-    if not math.isfinite(number):
-        return None
-    if not explicit and number <= PDL1_FRACTION_LIMIT:
-        return number * 100.0
-    return number
+    text = text.rstrip("%").strip()
+    if (spread := PDL1_SPREAD.match(text)) is not None:
+        return (float(spread.group(1)) + float(spread.group(2))) / 2.0
+    number = PDL1_LEAD.match(text)
+    return float(number.group(1)) if number is not None else None
 
 
 def pdl1_label(percent: object) -> int | None:
@@ -207,8 +207,31 @@ def pdl1_label(percent: object) -> int | None:
 
 
 def lcio_pdl1_label(value: object) -> int | None:
-    """`PD-L1 Raw`: `0.8` -> 80 % -> 1, `50` -> 1, `<1%` -> 0."""
-    return pdl1_label(parse_pdl1_percent(value))
+    """`PD-L1 Raw` mixes fractions, percents and prose: `0.8` -> 80 % -> 1.
+
+    The CRF writes verdicts instead of numbers, so STRONG(LY) POSITIVE and a bare
+    POSITIVE mean 100 %, WEAK(LY) POSITIVE means 10 % (not positive). A number
+    <= 1 is a fraction (`1` -> 100 %); a not assessable cell (`?`, `AWAITED`,
+    `INSUFFICIENT SAMPLE`) and an ambiguous `0/50%` drop.
+    """
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    text = " ".join(str(value).split()).upper()
+    if not text or text == "?" or any(word in text for word in LCIO_NOT_ASSESSABLE):
+        return None
+    if "STRONG" in text or ("POSITIVE" in text and "WEAK" not in text):
+        return pdl1_label(100.0)
+    if "WEAK" in text:
+        return pdl1_label(10.0)
+    if "/" in text:
+        return None
+    number = PDL1_LEAD.match(text)  # a trailing note (`10% right lung, neg left`)
+    if number is None:
+        return None
+    percent = float(number.group(1))
+    if percent <= PDL1_FRACTION_LIMIT:
+        percent *= 100.0
+    return pdl1_label(percent)
 
 
 def binary_label(value: object) -> int | None:
@@ -442,20 +465,34 @@ def pd1_pairs(root: Path, _write: bool = False, _overwrite: bool = False) -> lis
     return pairs
 
 
+def rome_mask(masks: Sequence[Path], case: str) -> Path | None:
+    """`Segmentation.nii.gz`/`segmentation_1.nii.gz`: any case, un-suffixed first."""
+    if not masks:
+        return None
+    exact = [path for path in masks if path.name.lower() == ROME_SEGMENTATION]
+    if exact:
+        return exact[0]
+    logging.warning(
+        f"Rome: {case} has no {ROME_SEGMENTATION}, falling back to {masks[0].name}"
+    )
+    return masks[0]
+
+
 def rome_pairs(root: Path, _write: bool = False, _overwrite: bool = False) -> list[Pair]:
-    """One folder per case: one scan plus a `segmentation.nii.gz` (case varies)."""
+    """One folder per case: one scan plus a `segmentation*.nii.gz` (case varies)."""
     base = root / "IMAGES"
     pairs: list[Pair] = []
     for case in sorted(path for path in base.iterdir() if path.is_dir()):
         files = sorted(path for path in case.iterdir() if path.name.endswith(SCAN_SUFFIX))
-        masks = [path for path in files if path.name.lower() == ROME_SEGMENTATION]
-        scans = [path for path in files if path.name.lower() != ROME_SEGMENTATION]
-        if len(masks) != 1 or len(scans) != 1:
+        masks = [path for path in files if path.name.lower().startswith(ROME_MASK_STEM)]
+        mask = rome_mask(masks, case.name)
+        scans = [path for path in files if path not in masks]
+        if mask is None or len(scans) != 1:
             logging.warning(
                 f"Rome: {case.name} holds {len(scans)} scan(s) and {len(masks)} mask(s)"
             )
             continue
-        pairs.append((case.name, scans[0], masks[0]))
+        pairs.append((case.name, scans[0], mask))
     return pairs
 
 
@@ -580,7 +617,7 @@ def lcio_pdl1(root: Path, source: pd.DataFrame) -> pd.DataFrame:
 
 
 def mainlc_pdl1(root: Path, source: pd.DataFrame) -> pd.DataFrame:
-    scores = pd.to_numeric(source[column(source, MAINLC_PDL1)], errors="coerce")
+    scores = source[column(source, MAINLC_PDL1)].map(mainlc_pdl1_percent)
     values = scores.map(pdl1_label)
     return finish(
         source, column(source, MAINLC_CARE_ID), binary_endpoint("pdl1_tps50", values)
