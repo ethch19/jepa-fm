@@ -1,19 +1,30 @@
-# iBOR binary: response (iPR, iCR), no response (iSD, iUPD, iCPD)
+# iBOR binary: response (iCR, iPR) vs no response (iSD, iPD, iUPD, iCPD)
 name: ibor_binary
 endpoint:
   kind: binary
-  label_column: iBOR
-  mapping:
-    1: [iPR, iCR]
-    0: [iSD, iUPD, iCPD]
+  label_column: ibor
 datasets:
   - name: LCIO
     role: pooled
     meta_file: /mnt/ethch/data/LCIO/lesions.parquet # node_id, npy_img_path, centroids, patient_id
-    labels_file: /mnt/ethch/data/LCIO/LCIO_ANON_Oct26.csv
-    join: [patient_id, "Study ID"]
+    labels_file: /mnt/ethch/data/LCIO/labels/ibor_binary.csv
+    join: [patient_id, patient_id]
     group: patient_id
     balance: [Gender, PerformanceStatus, Line, Drug, Age] # smd
+  # balance columns come from the pooled frame only (evals/splits.py), so an
+  # external cohort does not carry its own list here
+  - name: Rome
+    role: external
+    meta_file: /mnt/ethch/data/Rome/lesions.parquet
+    labels_file: /mnt/ethch/data/Rome/labels/ibor_binary.csv
+    join: [patient_id, patient_id]
+    group: patient_id
+  - name: MSK-ICI
+    role: external
+    meta_file: /mnt/ethch/data/MSK-ICI/lesions.parquet
+    labels_file: /mnt/ethch/data/MSK-ICI/labels/ibor_binary.csv
+    join: [patient_id, patient_id]
+    group: patient_id
 val_fraction: 0.2
 seed: 123
 smd_tolerance: 0.1

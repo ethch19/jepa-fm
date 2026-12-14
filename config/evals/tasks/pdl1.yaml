@@ -1,0 +1,31 @@
+# PD-L1 TPS >= 50 % (LCIO stores part of the values as fractions and parses them in code)
+name: pdl1
+endpoint:
+  kind: binary
+  label_column: pdl1_tps50
+datasets:
+  - name: MainLC
+    role: pooled
+    meta_file: /mnt/ethch/data/MainLC/lesions.parquet # node_id, npy_img_path, centroids, patient_id
+    labels_file: /mnt/ethch/data/MainLC/labels/pdl1.csv
+    join: [patient_id, patient_id]
+    group: patient_id
+  # balance columns come from the pooled frame only (evals/splits.py), so an
+  # external cohort does not carry its own list here
+  - name: LCIO
+    role: external
+    meta_file: /mnt/ethch/data/LCIO/lesions.parquet
+    labels_file: /mnt/ethch/data/LCIO/labels/pdl1.csv
+    join: [patient_id, patient_id]
+    group: patient_id
+  - name: MSK-ICI
+    role: external
+    meta_file: /mnt/ethch/data/MSK-ICI/lesions.parquet
+    labels_file: /mnt/ethch/data/MSK-ICI/labels/pdl1.csv
+    join: [patient_id, patient_id]
+    group: patient_id
+val_fraction: 0.2
+seed: 123
+smd_tolerance: 0.1
+n_tries: 200 # smd tries
+cache: true # false = always extract, never re-use cache

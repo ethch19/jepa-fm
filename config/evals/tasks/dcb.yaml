@@ -1,0 +1,26 @@
+# durable clinical benefit: Rome derives it from the duration of response (>= 6 months)
+name: dcb
+endpoint:
+  kind: binary
+  label_column: dcb
+datasets:
+  - name: LCIO
+    role: pooled
+    meta_file: /mnt/ethch/data/LCIO/lesions.parquet # node_id, npy_img_path, centroids, patient_id
+    labels_file: /mnt/ethch/data/LCIO/labels/dcb.csv
+    join: [patient_id, patient_id]
+    group: patient_id
+    balance: [Gender, PerformanceStatus, Line, Drug, Age] # smd
+  # balance columns come from the pooled frame only (evals/splits.py), so an
+  # external cohort does not carry its own list here
+  - name: Rome
+    role: external
+    meta_file: /mnt/ethch/data/Rome/lesions.parquet
+    labels_file: /mnt/ethch/data/Rome/labels/dcb.csv
+    join: [patient_id, patient_id]
+    group: patient_id
+val_fraction: 0.2
+seed: 123
+smd_tolerance: 0.1
+n_tries: 200 # smd tries
+cache: true # false = always extract, never re-use cache
