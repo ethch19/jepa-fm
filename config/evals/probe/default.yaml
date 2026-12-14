@@ -5,10 +5,10 @@ fold_seed: 123
 only: [] # specify to run specific combinations, e.g. ["pearson:ridge", "none:logreg"]. leave empty for all.
 max_features: 25
 selectors: # keys each selector reads; any other key is ignored
-  none: {}
+  none: {skip_models: [knn, pls, rf, xgb, svm_linear, svm_rbf]} # skip_models
   pearson: {threshold: 0.95} # threshold
   spearman: {threshold: 0.95} # threshold
-  pca: {n_components: 25} # n_components
+  pca: {n_components: 25, skip_models: [knn, pls, rf, xgb, svm_linear, svm_rbf]} # n_components, skip_models
   rfe: {} # n_features (default max_features), step
 models: # keys each model reads; any other key is ignored
   knn: {n_neighbors: 15} # n_neighbors (weights is fixed to uniform)

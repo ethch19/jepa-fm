@@ -25,6 +25,7 @@ from jepa_fm.evals.targets import Target, subset, target_from_frame
 from jepa_fm.runtime.config import EvalsConfig
 
 _CV_ERRORS = (ValueError, TypeError, RuntimeError, ImportError)
+SKIP_MODELS = "skip_models"  # reserved per-selector key, read here and not by the selectors
 
 
 @dataclass
@@ -59,25 +60,26 @@ def probe_config(evals: EvalsConfig) -> ProbeConfig | None:
     if "stats" in settings:
         raise ValueError("stats: set the probe statistics at evals.stats, not under linear_probe")
     typed = OmegaConf.merge(OmegaConf.structured(ProbeConfig), settings)
-    return replace(
+    cfg = replace(
         cast(ProbeConfig, OmegaConf.to_object(typed)),
         stats=StatsConfig(**evals.stats),
     )
+    for name, params in cfg.selectors.items():
+        skipped_models(name, params)
+    return cfg
 
 
 def run_probe_task(
     task: TaskSpec, cohorts: Sequence[Cohort], cfg: ProbeConfig
 ) -> ProbeResult:
-    if not cfg.selectors:
-        raise ValueError("no selectors declared in the probe config")
     kind = task.endpoint.kind
-    _check_only(cfg, kind)
-    selectors = _restrict(cfg.selectors, cfg.only, 0)
-    declared = cfg.survival_models if kind is EndpointKind.SURVIVAL else cfg.models
-    map_name = "survival_models" if kind is EndpointKind.SURVIVAL else "models"
-    if not declared:
-        raise ValueError(f"no {map_name} declared in the probe config")
-    models = _models_for(kind, _restrict(declared, cfg.only, 1), map_name)
+    grid = model_pairs(cfg, kind)
+    # skip_models is a probe-config key, so it never reaches the selector fits
+    selectors = {
+        name: {key: value for key, value in params.items() if key != SKIP_MODELS}
+        for name, params in _restrict(cfg.selectors, cfg.only, 0).items()
+        if name in grid
+    }
 
     fit_x, fit_frame = pooled(cohorts, "train")
     if not len(fit_frame):
@@ -96,7 +98,7 @@ def run_probe_task(
     # selectors are deterministic given fold_seed, so fit each one once per fold and let
     # every model reuse the shared transform
     fold_fits = _fold_selectors(selectors, dev_x, dev_target, folds, cfg)
-    for selector_name in selectors:
+    for selector_name, models in grid.items():
         for model_name, model_params in models.items():
             for fold, (train, val) in enumerate(folds):
                 reused = fold_fits[(selector_name, fold)]
@@ -147,8 +149,7 @@ def run_probe_task(
     cv = pd.DataFrame(rows)
     if cv.empty:
         raise ValueError(
-            f"{task.name}: no {kind.value} variant fits selectors {list(selectors)} "
-            f"and models {list(models)}"
+            f"{task.name}: no {kind.value} variant fits {sorted(_pairs(grid))}"
         )
     metric = SELECTION_METRIC[kind]
     means = cast(pd.Series, cv.groupby(["selector", "model"], sort=False)[metric].mean())
@@ -161,7 +162,7 @@ def run_probe_task(
     selector_name, model_name = selected
     try:
         selector, model, keep = _fit(
-            selector_name, selectors[selector_name], model_name, models[model_name],
+            selector_name, selectors[selector_name], model_name, grid[selector_name][model_name],
             fit_x, fit_target, cfg,
         )
     except _CV_ERRORS as exc:
@@ -195,6 +196,52 @@ def run_probe_task(
         external=external,
         pooled=(fit_x[:, _keep(fit_x, cfg.var_eps)], fit_target),
     )
+
+
+def skipped_models(selector_name: str, params: Mapping[str, object]) -> frozenset[str]:
+    """The reserved skip_models entry of one selector; unknown model names are a config error"""
+    raw = params.get(SKIP_MODELS) or ()
+    if isinstance(raw, str) or not isinstance(raw, Sequence):
+        raise ValueError(
+            f"selector {selector_name}: skip_models must list model names, got {raw!r}"
+        )
+    known = [model.value for model in ModelKind]
+    for name in raw:
+        if str(name) not in known:
+            raise ValueError(
+                f"selector {selector_name}: skip_models names unknown model {name!r}; "
+                f"models are {known}"
+            )
+    return frozenset(str(name) for name in raw)
+
+
+def model_pairs(
+    cfg: ProbeConfig, kind: EndpointKind
+) -> dict[str, dict[str, Mapping[str, object]]]:
+    """(selector, model) pairs to run, honouring each selector's skip_models"""
+    if not cfg.selectors:
+        raise ValueError("no selectors declared in the probe config")
+    _check_only(cfg, kind)
+    declared = cfg.survival_models if kind is EndpointKind.SURVIVAL else cfg.models
+    map_name = "survival_models" if kind is EndpointKind.SURVIVAL else "models"
+    if not declared:
+        raise ValueError(f"no {map_name} declared in the probe config")
+    models = _models_for(kind, _restrict(declared, cfg.only, 1), map_name)
+    grid: dict[str, dict[str, Mapping[str, object]]] = {}
+    for name, params in _restrict(cfg.selectors, cfg.only, 0).items():
+        skipped = skipped_models(name, params)
+        kept = {model: values for model, values in models.items() if model not in skipped}
+        if kept:
+            grid[name] = kept
+    if not grid:
+        raise ValueError(
+            f"every selector skips every {kind.value} model {list(models)}"
+        )
+    return grid
+
+
+def _pairs(grid: Mapping[str, Mapping[str, object]]) -> list[tuple[str, str]]:
+    return [(selector, model) for selector, models in grid.items() for model in models]
 
 
 def _dev_rows(cohorts: Sequence[Cohort]) -> tuple[np.ndarray, pd.DataFrame]:
