@@ -72,6 +72,11 @@ def group_column(spec: DatasetSpec, frame: pd.DataFrame) -> str:
     raise ValueError(f"{spec.name}: no group column in the meta file")
 
 
+def labelled_rows(frame: pd.DataFrame, endpoint: Endpoint) -> pd.Series:
+    """Rows the endpoint has a label for: one combined table has holes per endpoint."""
+    return frame.reindex(columns=list(endpoint.target_columns)).notna().all(axis=1)
+
+
 def build_frame(spec: DatasetSpec, endpoint: Endpoint) -> pd.DataFrame:
     meta = load_table(spec.meta_file)
     frame = prepare_frame(meta, spec.name)
@@ -92,6 +97,9 @@ def build_frame(spec: DatasetSpec, endpoint: Endpoint) -> pd.DataFrame:
             .merge(labels, on=MATCH_COLUMN, how="inner")
             .drop(columns=MATCH_COLUMN)
         )
+
+    if spec.labels_file is not None:
+        frame = frame.loc[labelled_rows(frame, endpoint)]
 
     encoded = endpoint.encode(frame)
     missing = [col for col in endpoint.target_columns if col not in encoded.columns]

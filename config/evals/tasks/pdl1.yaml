@@ -7,7 +7,7 @@ datasets:
   - name: MainLC
     role: pooled
     meta_file: /mnt/ethch/data/MainLC/lesions.parquet # node_id, npy_img_path, centroids, patient_id
-    labels_file: /mnt/ethch/data/MainLC/labels/pdl1.csv
+    labels_file: /mnt/ethch/data/MainLC/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
   # balance columns come from the pooled frame only (evals/splits.py), so an
@@ -15,13 +15,13 @@ datasets:
   - name: LCIO
     role: external
     meta_file: /mnt/ethch/data/LCIO/lesions.parquet
-    labels_file: /mnt/ethch/data/LCIO/labels/pdl1.csv
+    labels_file: /mnt/ethch/data/LCIO/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
   - name: MSK-ICI
     role: external
     meta_file: /mnt/ethch/data/MSK-ICI/lesions.parquet
-    labels_file: /mnt/ethch/data/MSK-ICI/labels/pdl1.csv
+    labels_file: /mnt/ethch/data/MSK-ICI/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
 val_fraction: 0.2

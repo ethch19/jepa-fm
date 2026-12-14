@@ -9,7 +9,7 @@ datasets:
   - name: MainLC
     role: pooled
     meta_file: /mnt/ethch/data/MainLC/lesions.parquet # node_id, npy_img_path, centroids, patient_id
-    labels_file: /mnt/ethch/data/MainLC/labels/os_3y.csv
+    labels_file: /mnt/ethch/data/MainLC/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
   # balance columns come from the pooled frame only (evals/splits.py), so an
@@ -17,7 +17,7 @@ datasets:
   - name: NSCLC-Radiogenomics
     role: external
     meta_file: /mnt/ethch/data/NSCLC-Radiogenomics/lesions.parquet
-    labels_file: /mnt/ethch/data/NSCLC-Radiogenomics/labels/os_3y.csv
+    labels_file: /mnt/ethch/data/NSCLC-Radiogenomics/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
 val_fraction: 0.2

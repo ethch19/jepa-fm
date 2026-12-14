@@ -25,7 +25,7 @@ from jepa_fm.evals.extract import (
     write_cache,
 )
 from jepa_fm.evals.finetune.run import FinetuneEvalConfig, finetune_config, run_finetune_task
-from jepa_fm.evals.ingest import build_frame
+from jepa_fm.evals.ingest import build_frame, labelled_rows
 from jepa_fm.evals.linear_probe import ProbeConfig, probe_config, run_probe_task
 from jepa_fm.evals.report import (
     eval_run,
@@ -139,17 +139,19 @@ def run_tasks(
     cohorts: list[Cohort] = []
     rows = []
     for task in tasks:
+        keep = {
+            spec.name: labelled_rows(frames[spec.name], task.endpoint).to_numpy()
+            for spec in task.datasets
+        }
         task_cohorts = build_cohorts(
             task,
             {
-                spec.name: (
-                    frames[spec.name]
-                    if task.endpoint == endpoint_of[spec.name]
-                    else task.endpoint.encode(frames[spec.name])
-                )
+                # one combined label table per dataset: keep the rows this task's
+                # endpoint has a label for, and the matching feature rows
+                spec.name: task.endpoint.encode(frames[spec.name][keep[spec.name]])
                 for spec in task.datasets
             },
-            features,
+            {spec.name: features[spec.name][keep[spec.name]] for spec in task.datasets},
             cfg.split_dir,
         )
         cohorts.extend(task_cohorts)

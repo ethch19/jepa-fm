@@ -2,7 +2,8 @@
 
 Per `--dataset`: pair every scan with its mask, run the shared `utils.process`
 pipeline into <DS>/npy + <DS>/lesions.parquet, then encode the endpoints of the
-raw clinical table into <DS>/labels/<task>.csv (config/evals/tasks/*.yaml).
+raw clinical table into <DS>/labels/<task>.csv, plus one combined
+<DS>/labels/all.csv (config/evals/tasks/*.yaml point there).
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import argparse
 import logging
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 from pathlib import Path
@@ -34,6 +35,7 @@ ALL = "all"
 
 TABLE_NAME = "lesions.parquet"
 LABELS_DIR = "labels"
+ALL_LABELS = "all.csv"
 FILTERED_DIR = "_filtered"
 SCAN_SUFFIX = ".nii.gz"
 SEG_PREFIX = "seg"
@@ -779,6 +781,44 @@ def finalise_table(
     return frame
 
 
+def shared_conflict(
+    name: str, task: str, merged: pd.DataFrame, frame: pd.DataFrame, shared: Sequence[str]
+) -> None:
+    """A clinical column two label files carry must agree where both have a value."""
+    left = merged.set_index(JOIN_COLUMN)
+    right = frame.set_index(JOIN_COLUMN)
+    both = left.index.intersection(right.index)
+    for label in shared:
+        one = left.loc[both, label].astype("object")
+        two = right.loc[both, label].astype("object")
+        differs = one.notna() & two.notna() & (one != two)
+        if bool(differs.any()):
+            patient = both[differs.to_numpy()][0]
+            raise ValueError(
+                f"{name}: clinical column {label!r} disagrees for patient "
+                f"{patient!r} between the combined labels and the {task} labels; "
+                f"the two clinical sources do not match"
+            )
+
+
+def combined_labels(name: str, labels: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+    """One label table per dataset: outer merge of the endpoints on patient_id."""
+    tasks = list(labels)
+    merged = labels[tasks[0]].copy()
+    for task in tasks[1:]:
+        frame = labels[task]
+        shared = sorted((set(merged.columns) & set(frame.columns)) - {JOIN_COLUMN})
+        shared_conflict(name, task, merged, frame, shared)
+        merged = merged.merge(
+            frame, on=JOIN_COLUMN, how="outer", suffixes=("", f"_{task}")
+        )
+        for label in shared:  # the files agree where both have a value: fill holes
+            copy = f"{label}_{task}"
+            merged[label] = merged[label].where(merged[label].notna(), merged[copy])
+            merged = merged.drop(columns=copy)
+    return merged
+
+
 def emit_labels(
     name: str,
     root: Path,
@@ -826,6 +866,15 @@ def emit_labels(
             path = root / LABELS_DIR / f"{task}.csv"
             path.parent.mkdir(parents=True, exist_ok=True)
             frame.to_csv(path, index=False)
+    combined = combined_labels(name, labels)
+    logging.info(
+        f"{name}/all: {len(combined)} patients, {len(combined.columns)} columns "
+        f"from {len(labels)} endpoint(s)"
+    )
+    if write:
+        path = root / LABELS_DIR / ALL_LABELS
+        path.parent.mkdir(parents=True, exist_ok=True)
+        combined.to_csv(path, index=False)
 
 
 def prepare_cohort(name: str, options: Options) -> None:

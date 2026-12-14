@@ -7,7 +7,7 @@ datasets:
   - name: LCIO
     role: pooled
     meta_file: /mnt/ethch/data/LCIO/lesions.parquet # node_id, npy_img_path, centroids, patient_id
-    labels_file: /mnt/ethch/data/LCIO/labels/ibor_binary.csv
+    labels_file: /mnt/ethch/data/LCIO/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
     balance: [Gender, PerformanceStatus, Line, Drug, Age] # smd
@@ -16,13 +16,13 @@ datasets:
   - name: Rome
     role: external
     meta_file: /mnt/ethch/data/Rome/lesions.parquet
-    labels_file: /mnt/ethch/data/Rome/labels/ibor_binary.csv
+    labels_file: /mnt/ethch/data/Rome/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
   - name: MSK-ICI
     role: external
     meta_file: /mnt/ethch/data/MSK-ICI/lesions.parquet
-    labels_file: /mnt/ethch/data/MSK-ICI/labels/ibor_binary.csv
+    labels_file: /mnt/ethch/data/MSK-ICI/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
 val_fraction: 0.2

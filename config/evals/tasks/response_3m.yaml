@@ -7,7 +7,7 @@ datasets:
   - name: LCIO
     role: pooled
     meta_file: /mnt/ethch/data/LCIO/lesions.parquet # node_id, npy_img_path, centroids, patient_id
-    labels_file: /mnt/ethch/data/LCIO/labels/response_3m.csv
+    labels_file: /mnt/ethch/data/LCIO/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
     balance: [Gender, PerformanceStatus, Line, Drug, Age] # smd
@@ -16,7 +16,7 @@ datasets:
   - name: PD-1
     role: external
     meta_file: /mnt/ethch/data/PD-1/lesions.parquet
-    labels_file: /mnt/ethch/data/PD-1/labels/response_3m.csv
+    labels_file: /mnt/ethch/data/PD-1/labels/all.csv
     join: [patient_id, patient_id]
     group: patient_id
 val_fraction: 0.2
