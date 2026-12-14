@@ -56,10 +56,21 @@ def cap_mask(mask: np.ndarray, scores: np.ndarray | None, max_features: int) -> 
         chosen = keep[:max_features]
     else:
         ranked = np.nan_to_num(
-            np.asarray(scores, dtype=np.float64), nan=-np.inf, posinf=-np.inf, neginf=-np.inf
+            np.ravel(np.asarray(scores, dtype=np.float64)),
+            nan=-np.inf,
+            posinf=-np.inf,
+            neginf=-np.inf,
         )
-        order = np.argsort(-ranked[keep], kind="stable")
-        chosen = keep[order[:max_features]]
+        if ranked.size == mask.size:  # scores cover every input column
+            ranking = keep[np.argsort(-ranked[keep], kind="stable")]
+        elif ranked.size == keep.size:  # scores cover the kept columns only
+            ranking = keep[np.argsort(-ranked, kind="stable")]
+        else:
+            raise ValueError(
+                f"scores has {ranked.size} entries, expected {mask.size} per input column "
+                f"or {keep.size} per kept column"
+            )
+        chosen = ranking[:max_features]
     capped = np.zeros(mask.shape, dtype=bool)
     capped[chosen] = True
     return capped
