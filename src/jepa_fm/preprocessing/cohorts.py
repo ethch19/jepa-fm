@@ -44,6 +44,9 @@ JOIN_COLUMN = "patient_id"
 # utils.process calls the component index `label`; MSK-ICI ships a clinical
 # `label` column and ingest.check_join refuses column names shared with meta
 COMPONENT_COLUMN = "component"
+# LCIO re-segments 33 of its 155 patients into `<seg><stem>_mc`; the `p`/`s` masks
+# next to every patient are decoys and are never looked up
+LCIO_MC_SUFFIX = "_mc"
 
 SURVIVAL_CAP_DAYS = 1095.0
 PDL1_THRESHOLD = 50.0
@@ -413,7 +416,7 @@ def paired_scans(scan_root: Path, mask_root: Path) -> list[Pair]:
         stem = mask.name[: -len(SCAN_SUFFIX)].removeprefix(SEG_PREFIX)
         scan = scans.pop(stem, None)
         if scan is None:
-            skipped += 1  # LCIO ships `seg<stem>p/s` re-segmentations next to the clean one
+            skipped += 1
             continue
         pairs.append((stem, scan, mask))
     logging.info(
@@ -424,9 +427,35 @@ def paired_scans(scan_root: Path, mask_root: Path) -> list[Pair]:
 
 
 def lcio_pairs(root: Path, _write: bool = False, _overwrite: bool = False) -> list[Pair]:
-    """`NIFTI/SEGMENTATIONS/FINAL/seg<stem>` next to `NIFTI/IMAGES/<stem>`."""
+    """`NIFTI/SEGMENTATIONS/FINAL/seg<stem>` next to `NIFTI/IMAGES/<stem>`.
+
+    Only two exact mask names are ever looked up per stem: the plain clean mask,
+    then the `_mc` one. The `seg<stem>p`/`seg<stem>s` re-segmentations cannot be
+    selected by construction, not merely ranked last.
+    """
     base = root / "NIFTI"
-    return paired_scans(base / "IMAGES", base / "SEGMENTATIONS" / "FINAL")
+    masks = {
+        path.name[: -len(SCAN_SUFFIX)]: path
+        for path in index_files(base / "SEGMENTATIONS" / "FINAL", SCAN_SUFFIX)
+    }
+    pairs: list[Pair] = []
+    fallback: list[str] = []
+    for scan in index_files(base / "IMAGES", SCAN_SUFFIX):
+        stem = scan.name[: -len(SCAN_SUFFIX)]
+        mask = masks.get(f"{SEG_PREFIX}{stem}")
+        if mask is None:
+            mask = masks.get(f"{SEG_PREFIX}{stem}{LCIO_MC_SUFFIX}")
+            if mask is None:
+                logging.warning(f"LCIO: {stem} has no clean mask nor a _mc one")
+                continue
+            fallback.append(stem)
+        pairs.append((stem, scan, mask))
+    if fallback:
+        logging.warning(
+            f"LCIO: {len(fallback)} patient(s) fall back to {LCIO_MC_SUFFIX}: "
+            f"{', '.join(fallback)}"
+        )
+    return pairs
 
 
 def mainlc_pairs(root: Path, _write: bool = False, _overwrite: bool = False) -> list[Pair]:
