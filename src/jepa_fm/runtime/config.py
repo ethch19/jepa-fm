@@ -151,6 +151,7 @@ class EvalsConfig:
     mlflow_experiment: str = "jepa-fm-eval"
     stats: dict[str, int] = field(default_factory=dict)
     linear_probe: dict[str, Any] | None = None
+    finetune: dict[str, Any] | None = None
 
 # == YAML CONFIG ==
 @dataclass

@@ -41,6 +41,7 @@ class EvaluationDataset(Dataset):
         voxel_format: VoxelFormat | str = VoxelFormat.REVERSED,
         *,
         name: str,
+        augment: bool = False,
     ) -> None:
         self.name = name
         self.labels = frame
@@ -50,7 +51,12 @@ class EvaluationDataset(Dataset):
             if isinstance(voxel_format, str)
             else voxel_format
         )
-        self.transform = PretrainDataset.inf_transform()
+        self.augment = augment
+        self.transform = (
+            PretrainDataset.train_transform(self.crop_size)
+            if augment
+            else PretrainDataset.inf_transform()
+        )
 
         coords = ("centroid_x", "centroid_y", "centroid_z")
         if self.voxel_format is VoxelFormat.REVERSED:

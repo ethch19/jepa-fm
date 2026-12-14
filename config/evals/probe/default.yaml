@@ -3,29 +3,29 @@ cv_folds: 5 # stratified group k-fold over pooled dev rows; 1 = the persisted tr
 max_survival_days: 1095
 fold_seed: 123
 only: [] # specify to run specific combinations, e.g. ["pearson:ridge", "none:logreg"]. leave empty for all.
-max_features: 15
-selectors:
+max_features: 25
+selectors: # keys each selector reads; any other key is ignored
   none: {}
-  pearson: {threshold: 0.95}
-  spearman: {threshold: 0.95}
-  kendall: {threshold: 0.95}
-  pca: {n_components: 15}
-  lasso: {C: 0.5}
-  elasticnet: {C: 0.5, l1_ratio: 0.5}
-  boruta: {max_iter: 100}
-  rfe: {}
-models:
-  knn: {n_neighbors: 15}
+  pearson: {threshold: 0.95} # threshold
+  spearman: {threshold: 0.95} # threshold
+  kendall: {threshold: 0.8} # threshold
+  pca: {n_components: 25} # n_components
+  lasso: {C: 0.5} # C (label) or alpha (survival), l1_ratio; a list runs an inner CV search
+  elasticnet: {C: 0.5, l1_ratio: 0.5} # C (label) or alpha (survival), l1_ratio; a list runs an inner CV search
+  boruta: {max_iter: 100} # max_iter
+  rfe: {} # n_features (default max_features), step
+models: # keys each model reads; any other key is ignored
+  knn: {n_neighbors: 15} # n_neighbors (weights is fixed to uniform)
   gnb: {}
-  logreg: {}
-  ridge: {C: 1.0}
-  lasso: {C: 0.1}
-  elasticnet: {C: 0.1, l1_ratio: 0.5}
-  pls: {n_components: 8}
-  rf: {n_estimators: 500, min_samples_leaf: 3}
-  xgb: {n_estimators: 500, max_depth: 3, learning_rate: 0.05}
-  svm_linear: {C: 1.0}
-  svm_rbf: {C: 1.0}
-survival_models:
-  cox: {alpha: 1.0}
-  coxnet: {alpha: 0.01, l1_ratio: 0.5}
+  logreg: {} # unregularised
+  ridge: {C: [0.001, 0.01, 0.1, 1.0, 10.0]} # C (l2); a list = inner CV
+  lasso: {C: 0.1} # C, l1_ratio; a list = inner CV
+  elasticnet: {C: [0.001, 0.01, 0.1, 1.0, 10.0], l1_ratio: 0.5} # C, l1_ratio; a list = inner CV
+  pls: {n_components: 8} # n_components
+  rf: {n_estimators: 500, max_depth: 5, min_samples_leaf: 3} # n_estimators, min_samples_leaf, max_depth (null = unlimited)
+  xgb: {n_estimators: 150, max_depth: 3, learning_rate: 0.05, subsample: 0.8, colsample_bytree: 0.3, reg_lambda: 2.0} # n_estimators, max_depth, learning_rate, subsample, colsample_bytree, reg_lambda
+  svm_linear: {C: [0.001, 0.01, 0.1, 1.0, 10.0]} # C; a list = inner CV
+  svm_rbf: {C: 1.0} # C; a list = inner CV
+survival_models: # keys each model reads; any other key is ignored
+  cox: {alpha: [0.001, 0.01, 0.1, 1.0, 10.0]} # alpha; a list = inner CV (ties=efron, n_iter=100 fixed)
+  coxnet: {alpha: 0.01, l1_ratio: 0.5} # alpha, l1_ratio

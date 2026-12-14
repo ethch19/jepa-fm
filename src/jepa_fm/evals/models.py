@@ -7,8 +7,9 @@ from typing import Protocol
 import numpy as np
 from scipy.special import softmax
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
 from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
+from sklearn.model_selection import GridSearchCV, StratifiedKFold
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.svm import SVC
@@ -17,7 +18,7 @@ from sksurv.linear_model import CoxnetSurvivalAnalysis, CoxPHSurvivalAnalysis
 from sksurv.metrics import concordance_index_censored
 from xgboost import XGBClassifier
 
-from jepa_fm.evals.targets import Target, structured_survival
+from jepa_fm.evals.targets import Target, structured_survival, subset
 from jepa_fm.evals.tasks import EndpointKind
 
 
@@ -99,13 +100,45 @@ def _logistic(l1_ratio: float, solver: str, strength: float) -> LogisticRegressi
     )
 
 
+def _depth(value: object) -> int | None:
+    return None if value is None else int(value)  # type: ignore[arg-type]
+
+
+def _grid(value: object) -> list[float] | None:
+    return [float(v) for v in value] if isinstance(value, (list, tuple)) else None  # type: ignore[union-attr]
+
+
+def _folds(seed: int) -> StratifiedKFold:
+    return StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+
+
+def _cv_logistic(
+    grid: list[float], l1_ratio: float, solver: str, seed: int
+) -> LogisticRegressionCV:
+    # l1_ratios carries the penalty: (0,) is l2, (1,) is l1, in between is elasticnet
+    return LogisticRegressionCV(
+        Cs=grid,
+        cv=_folds(seed),
+        scoring="roc_auc",
+        solver=solver,
+        l1_ratios=(l1_ratio if solver == "saga" else 0.0,),
+        max_iter=5000,
+        random_state=seed,
+    )
+
+
 class _SklearnClassifier(_Model):
     def fit(self, x: np.ndarray, target: Target) -> _SklearnClassifier:
         self._check(target)
-        self._estimator = self._build(x)
         labels = target.label_vector()
         self._n_classes = int(labels.max()) + 1
+        self._estimator = self._build(x)
         self._estimator.fit(x, labels)
+        if hasattr(self._estimator, "C_"):
+            picked = float(np.ravel(self._estimator.C_)[0])
+            print(f"{self.kind}: inner CV picked C={picked:.3g}")
+        if hasattr(self._estimator, "best_params_"):
+            print(f"{self.kind}: inner CV picked {self._estimator.best_params_}")
         return self
 
     def score(self, x: np.ndarray) -> np.ndarray:
@@ -137,16 +170,22 @@ class _GaussianNB(_SklearnClassifier):
 
 
 class _LogReg(_SklearnClassifier):
-    def _build(self, x: np.ndarray) -> LogisticRegression:
-        return _logistic(0.0, "lbfgs", 1e6) if self.kind is ModelKind.LOGREG else _logistic(
-            0.0, "lbfgs", float(self._param("C", 1.0))  # type: ignore[arg-type]
-        )
+    def _build(self, x: np.ndarray) -> LogisticRegression | LogisticRegressionCV:
+        if self.kind is ModelKind.LOGREG:
+            return _logistic(0.0, "lbfgs", 1e6)
+        grid = _grid(self._param("C", 1.0))
+        if grid is None:
+            return _logistic(0.0, "lbfgs", float(self._param("C", 1.0)))  # type: ignore[arg-type]
+        return _cv_logistic(grid, 0.0, "lbfgs", self.seed)
 
 
 class _SagaLogReg(_SklearnClassifier):
-    def _build(self, x: np.ndarray) -> LogisticRegression:
+    def _build(self, x: np.ndarray) -> LogisticRegression | LogisticRegressionCV:
         ratio = 1.0 if self.kind is ModelKind.LASSO else float(self._param("l1_ratio", 0.5))  # type: ignore[arg-type]
-        return _logistic(ratio, "saga", float(self._param("C", 0.1)))  # type: ignore[arg-type]
+        grid = _grid(self._param("C", 0.1))
+        if grid is None:
+            return _logistic(ratio, "saga", float(self._param("C", 0.1)))  # type: ignore[arg-type]
+        return _cv_logistic(grid, ratio, "saga", self.seed)
 
 
 class _PLS(_SklearnClassifier):
@@ -178,6 +217,7 @@ class _RandomForest(_SklearnClassifier):
         return RandomForestClassifier(
             n_estimators=int(self._param("n_estimators", 500)),  # type: ignore[arg-type]
             min_samples_leaf=int(self._param("min_samples_leaf", 3)),  # type: ignore[arg-type]
+            max_depth=_depth(self._param("max_depth", None)),
             random_state=self.seed,
             n_jobs=-1,
         )
@@ -189,8 +229,9 @@ class _XGBoost(_SklearnClassifier):
             n_estimators=int(self._param("n_estimators", 500)),  # type: ignore[arg-type]
             max_depth=int(self._param("max_depth", 3)),  # type: ignore[arg-type]
             learning_rate=float(self._param("learning_rate", 0.05)),  # type: ignore[arg-type]
-            subsample=0.8,
-            colsample_bytree=0.8,
+            subsample=float(self._param("subsample", 0.8)),  # type: ignore[arg-type]
+            colsample_bytree=float(self._param("colsample_bytree", 0.8)),  # type: ignore[arg-type]
+            reg_lambda=float(self._param("reg_lambda", 1.0)),  # type: ignore[arg-type]
             random_state=self.seed,
             tree_method="hist",
             n_jobs=-1,
@@ -199,9 +240,15 @@ class _XGBoost(_SklearnClassifier):
 
 
 class _SVM(_SklearnClassifier):
-    def _build(self, x: np.ndarray) -> SVC:
+    def _build(self, x: np.ndarray) -> SVC | GridSearchCV:
         kernel = "linear" if self.kind is ModelKind.SVM_LINEAR else "rbf"
-        return SVC(kernel=kernel, C=float(self._param("C", 1.0)))  # type: ignore[arg-type]
+        grid = _grid(self._param("C", 1.0))
+        if grid is None:
+            return SVC(kernel=kernel, C=float(self._param("C", 1.0)))  # type: ignore[arg-type]
+        scoring = "roc_auc" if self._n_classes == 2 else "roc_auc_ovr"
+        return GridSearchCV(
+            SVC(kernel=kernel), {"C": grid}, scoring=scoring, cv=_folds(self.seed), refit=True
+        )
 
 
 class _SurvivalModel(_Model):
@@ -215,20 +262,46 @@ class _SurvivalModel(_Model):
 class _Cox(_SurvivalModel):
     def fit(self, x: np.ndarray, target: Target) -> _Cox:
         labels = self._labels(target)
-        self._estimator = self._build().fit(x, labels)
+        self._estimator = self._build(x, target).fit(x, labels)
         return self
 
     def score(self, x: np.ndarray) -> np.ndarray:
         return np.asarray(self._estimator.predict(x), dtype=np.float64)
 
-    def _build(self) -> CoxPHSurvivalAnalysis | CoxnetSurvivalAnalysis:
+    def _pick_alpha(self, x: np.ndarray, target: Target) -> float:
+        grid = _grid(self._param("alpha", 1.0))
+        if grid is None:
+            return float(self._param("alpha", 1.0))  # type: ignore[arg-type]
+        event = np.asarray(target.event, dtype=bool)
+        time = np.asarray(target.time, dtype=np.float64)
+        splits = list(_folds(self.seed).split(x, event))
+        scores: list[float] = []
+        for alpha in grid:
+            fold_scores = []
+            for train, val in splits:
+                model = CoxPHSurvivalAnalysis(alpha=alpha, n_iter=100, ties="efron").fit(
+                    x[train], structured_survival(subset(target, train))
+                )
+                if event[val].any():
+                    risk = model.predict(x[val])
+                    fold_scores.append(concordance_index_censored(event[val], time[val], risk)[0])
+            scores.append(float(np.mean(fold_scores)) if fold_scores else np.nan)
+        if not np.isfinite(scores).any():
+            return grid[0]
+        best = grid[int(np.nanargmax(scores))]
+        print(f"{self.kind}: inner CV picked alpha={best:.3g}")
+        return best
+
+    def _build(
+        self, x: np.ndarray, target: Target
+    ) -> CoxPHSurvivalAnalysis | CoxnetSurvivalAnalysis:
         if self.kind is ModelKind.COXNET:
             return CoxnetSurvivalAnalysis(
                 l1_ratio=float(self._param("l1_ratio", 1.0)),  # type: ignore[arg-type]
                 alphas=[float(self._param("alpha", 0.1))],  # type: ignore[list-item, arg-type]
             )
         return CoxPHSurvivalAnalysis(
-            alpha=float(self._param("alpha", 1.0)),  # type: ignore[arg-type]
+            alpha=self._pick_alpha(x, target),
             n_iter=100,
             ties="efron",
         )

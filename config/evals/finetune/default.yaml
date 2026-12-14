@@ -1,0 +1,10 @@
+epochs: 50
+warmup_epochs: 5 # LP-FT: head only, backbone frozen
+head_lr: 1.0e-3
+backbone_lr: 1.0e-5 # differential LR once the encoder unfreezes
+weight_decay: 0.05
+early_stopping: 10 # stop after N epochs without val improvement
+max_gradnorm: 1.0
+max_survival_days: 1095
+batch_size: 8 # >= 64 for Cox
+num_workers: 8

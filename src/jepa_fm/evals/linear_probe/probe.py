@@ -2,18 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import Any, cast
 
-import hydra
 import numpy as np
 import pandas as pd
-from dotenv import load_dotenv
-from omegaconf import DictConfig, OmegaConf
-from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
+from omegaconf import OmegaConf
 
-from jepa_fm.evals.cohorts import Cohort, load_cohorts, pooled
+from jepa_fm.evals.cohorts import Cohort, pooled
 from jepa_fm.evals.evaluate import Scored, score_cohort, score_stage
+from jepa_fm.evals.linear_probe.folds import fold_indices
 from jepa_fm.evals.models import (
     SELECTION_METRIC,
     TARGET_KINDS,
@@ -28,7 +25,6 @@ from jepa_fm.evals.targets import Target, subset, target_from_frame
 from jepa_fm.runtime.config import EvalsConfig
 
 _CV_ERRORS = (ValueError, TypeError, RuntimeError, ImportError)
-REPO = Path(__file__).parents[3]
 
 
 @dataclass
@@ -67,35 +63,6 @@ def probe_config(evals: EvalsConfig) -> ProbeConfig | None:
         cast(ProbeConfig, OmegaConf.to_object(typed)),
         stats=StatsConfig(**evals.stats),
     )
-
-
-def fold_indices(
-    frame: pd.DataFrame, labels: np.ndarray, cfg: ProbeConfig
-) -> list[tuple[np.ndarray, np.ndarray]]:
-    n_rows = len(frame)
-    if cfg.cv_folds <= 1:
-        split = frame["split"].to_numpy()
-        return [(np.flatnonzero(split == "train"), np.flatnonzero(split == "val"))]
-    n_folds = min(cfg.cv_folds, n_rows)
-    if "group" in frame.columns:
-        splitter: StratifiedGroupKFold | StratifiedKFold = StratifiedGroupKFold(
-            n_splits=n_folds, shuffle=True, random_state=cfg.fold_seed
-        )
-        return list(splitter.split(np.zeros(n_rows), labels, frame["group"].to_numpy()))
-    splitter = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=cfg.fold_seed)
-    return list(splitter.split(np.zeros(n_rows), labels))
-
-
-def aggregate(frame: pd.DataFrame) -> pd.DataFrame:
-    """Calculates mean per group after CV, per task, dataset, selector and model"""
-    skip = {"fold", "selected", "n_rows", "n_features", "n_pos", "n_neg"}
-    metrics = [c for c in frame.select_dtypes("number").columns if c not in skip]
-    keys = ["task", "dataset", "selector", "model"]
-    grouped = frame.groupby(keys, sort=False)[metrics]
-    # groupby returns Series|scalar in the stubs for an aggregating call; ours is 2-D
-    means = cast(pd.DataFrame, grouped.mean())
-    spread = cast(pd.DataFrame, grouped.std(ddof=0)).add_suffix("_sd")
-    return means.join(spread).reset_index()
 
 
 def run_probe_task(
@@ -340,68 +307,3 @@ def _models_for(
         f"no model in {name}={list(declared)} fits a {kind.value} endpoint; "
         f"use one of {[m.value for m in ModelKind if kind in TARGET_KINDS[m]]}"
     )
-
-
-def _probe_and_report(
-    tasks: Sequence[TaskSpec],
-    cache_dir: Path,
-    split_dir: Path,
-    ckpt: Path,
-    probe: ProbeConfig,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    from jepa_fm.evals.report import report_dir, report_task, write_results
-
-    out_dir = report_dir(cache_dir)
-    frames: list[pd.DataFrame] = []
-    winners: list[pd.DataFrame] = []
-    for task in tasks:
-        try:
-            cohorts = load_cohorts(task, cache_dir, ckpt, split_dir=split_dir)
-        except RuntimeError as exc:
-            raise ValueError(
-                f"no cached features for {task.name}; run jepa-eval first"
-            ) from exc
-        frame, winner = report_task(
-            run_probe_task(task, cohorts, probe),
-            task.name,
-            out_dir,
-            probe.max_survival_days,
-        )
-        frames.append(frame.assign(ckpt=str(ckpt)))
-        winners.append(winner)
-    results = pd.concat(frames, ignore_index=True)
-    best = pd.concat(winners, ignore_index=True)
-    write_results(results, out_dir, "probe_results")
-    write_results(best, out_dir, "best")
-    return results, best
-
-
-@hydra.main(version_base=None, config_path=str(REPO / "config" / "evals"), config_name="eval")
-def main(cfg: DictConfig) -> None:
-    from jepa_fm.evals.report import eval_run, log_results, report_dir
-    from jepa_fm.evals.runner import _cache_dir, _resolved, evals_config, load_evals_tasks
-
-    load_dotenv(REPO / ".env")
-    evals = evals_config(cfg)
-    probe = probe_config(evals)
-    if probe is None:
-        raise ValueError("the config declares no linear_probe block to run")
-    tasks = load_evals_tasks(evals)
-    if not tasks:
-        raise ValueError(f"no task file in {evals.config_dir}")
-
-    ckpt = Path(cfg.ckpt).expanduser().resolve()
-    if not ckpt.is_file():
-        raise ValueError(f"ckpt must be a checkpoint file, got {ckpt}")
-    cache_dir = _cache_dir(evals)
-    split_dir = (
-        _resolved(evals.split_dir) if evals.split_dir else report_dir(cache_dir) / "splits"
-    )
-    results, best = _probe_and_report(tasks, cache_dir, split_dir, ckpt, probe)
-    print(best.to_string(index=False))
-    with eval_run(evals.mlflow_experiment, f"probe-{ckpt.stem}"):
-        log_results(results, report_dir(cache_dir))
-
-
-if __name__ == "__main__":
-    main()

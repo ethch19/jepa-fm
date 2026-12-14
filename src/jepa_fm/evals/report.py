@@ -13,7 +13,7 @@ import pandas as pd
 from matplotlib.patches import Rectangle
 
 from jepa_fm.evals.km import at_risk, hazard_ratio, km_curve, plot_km, risk_groups
-from jepa_fm.evals.linear import ProbeResult, aggregate
+from jepa_fm.evals.linear_probe import ProbeResult, aggregate
 from jepa_fm.evals.models import SELECTION_METRIC
 from jepa_fm.evals.selectors import lasso_path
 from jepa_fm.evals.tasks import EndpointKind

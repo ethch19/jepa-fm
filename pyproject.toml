@@ -30,7 +30,7 @@ dependencies = [
 [project.scripts]
 jepa-train = "jepa_fm.runtime.lejepa:main"
 jepa-eval = "jepa_fm.evals.runner:main"
-jepa-probe = "jepa_fm.evals.linear:main"
+jepa-probe = "jepa_fm.evals.linear_probe:main"
 jepa-precompute-radiomics = "jepa_fm.data._radiomics_cli:main"
 jepa-preprocess-nlst = "jepa_fm.preprocessing.nlst:main"
 jepa-build-pairs = "jepa_fm.data.build_pairs:main"

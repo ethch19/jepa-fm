@@ -24,8 +24,9 @@ from jepa_fm.evals.extract import (
     load_features,
     write_cache,
 )
+from jepa_fm.evals.finetune.run import FinetuneEvalConfig, finetune_config, run_finetune_task
 from jepa_fm.evals.ingest import build_frame
-from jepa_fm.evals.linear import ProbeConfig, probe_config, run_probe_task
+from jepa_fm.evals.linear_probe import ProbeConfig, probe_config, run_probe_task
 from jepa_fm.evals.report import (
     eval_run,
     log_results,
@@ -99,6 +100,7 @@ def evaluate(
             "model_target": model_target,
         },
         probe_config(evals),
+        finetune_config(evals, device, cache_dir),
     )
     extract = frame["stage"] == "extract"
     return Evaluation(
@@ -175,35 +177,53 @@ def run_stages(
     extractor: FeatureExtractor,
     expected: Mapping[str, object],
     probe_cfg: ProbeConfig | None = None,
+    finetune_cfg: FinetuneEvalConfig | None = None,
 ) -> pd.DataFrame:
-    """Extraction, then the probe over the in-memory cohorts it just built."""
+    """Extraction, then the probe, then the fine-tune over the same cohorts."""
     summary, cohorts = run_tasks(tasks, extractor, cfg, expected)
-    if probe_cfg is None:
+    frames: list[pd.DataFrame] = [summary]
+    if probe_cfg is None and finetune_cfg is None:
         return summary
 
     out_dir = report_dir(cfg.cache_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    frames: list[pd.DataFrame] = []
-    winners: list[pd.DataFrame] = []
     cursor = 0
-    for task in tasks:
-        names = summary.loc[summary["task"] == task.name, "dataset"].tolist()
-        task_cohorts = cohorts[cursor : cursor + len(names)]
-        cursor += len(names)
-        frame, winner = report_task(
-            run_probe_task(task, task_cohorts, probe_cfg),
-            task.name,
-            out_dir,
-            probe_cfg.max_survival_days,
-        )
-        frames.append(frame.assign(ckpt=str(expected["ckpt"])))
-        winners.append(winner)
-    results = pd.concat(frames, ignore_index=True)
-    best = pd.concat(winners, ignore_index=True)
-    write_results(results, out_dir, "probe_results")
-    write_results(best, out_dir, "best")
-    print(best.to_string(index=False))
-    return pd.concat([summary, results], ignore_index=True)
+    if probe_cfg is not None:
+        probe_frames: list[pd.DataFrame] = []
+        winners: list[pd.DataFrame] = []
+        for task in tasks:
+            names = summary.loc[summary["task"] == task.name, "dataset"].tolist()
+            task_cohorts = cohorts[cursor : cursor + len(names)]
+            cursor += len(names)
+            frame, winner = report_task(
+                run_probe_task(task, task_cohorts, probe_cfg),
+                task.name,
+                out_dir,
+                probe_cfg.max_survival_days,
+            )
+            probe_frames.append(frame.assign(ckpt=str(expected["ckpt"])))
+            winners.append(winner)
+        results = pd.concat(probe_frames, ignore_index=True)
+        best = pd.concat(winners, ignore_index=True)
+        write_results(results, out_dir, "probe_results")
+        write_results(best, out_dir, "best")
+        print(best.to_string(index=False))
+        frames.append(results)
+
+    if finetune_cfg is not None:
+        ckpt = Path(str(expected["ckpt"]))
+        cursor = 0
+        fine_frames: list[pd.DataFrame] = []
+        for task in tasks:
+            names = summary.loc[summary["task"] == task.name, "dataset"].tolist()
+            task_cohorts = cohorts[cursor : cursor + len(names)]
+            cursor += len(names)
+            fine_frames.append(
+                run_finetune_task(task, ckpt, finetune_cfg, task_cohorts)
+            )
+        frames.append(pd.concat(fine_frames, ignore_index=True))
+
+    return pd.concat(frames, ignore_index=True)
 
 
 def _features(

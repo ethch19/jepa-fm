@@ -1,6 +1,7 @@
 defaults:
   - model: convnextv2_huge_3d
   - evals/probe@evals.linear_probe: default
+  - evals/finetune: default
   - _self_
 
 experiment: jepa-fm-pretrain

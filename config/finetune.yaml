@@ -1,6 +1,7 @@
 defaults:
   - model: adaptivecl_resnet50_3d
   - evals/probe@evals.linear_probe: default
+  - evals/finetune: default
   - _self_
 
 experiment: jepa-fm-finetune

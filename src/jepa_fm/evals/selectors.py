@@ -259,12 +259,8 @@ class _L1(_ColumnSelector):
                 cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=self.seed),
                 scoring="roc_auc",
                 solver="saga",
+                l1_ratios=[float(r) for r in ratio] if _is_list(ratio) else [float(ratio)],
                 max_iter=5000,
-                **(
-                    {"l1_ratios": [float(r) for r in ratio]}
-                    if _is_list(ratio)
-                    else {"l1_ratio": float(ratio)}
-                ),
             )
         else:
             model = LogisticRegression(
