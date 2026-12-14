@@ -6,12 +6,16 @@ import pandas as pd
 from jepa_fm.data.downstream import prepare_frame
 from jepa_fm.evals.tasks import DatasetSpec, Endpoint
 
+MATCH_COLUMN = "_match_id"
+
 
 def load_table(path: Path) -> pd.DataFrame:
     path = Path(path)
     name = path.name.lower()
     if name.endswith((".csv", ".csv.gz")):
-        frame = pd.read_csv(path)
+        # the parquet keeps patient_id as text, a csv of digit-only ids would come
+        # back as int64 and the join would refuse str against int64
+        frame = pd.read_csv(path, dtype={"patient_id": "object"})
     elif name.endswith(".parquet"):
         frame = pd.read_parquet(path)
     else:
@@ -45,6 +49,11 @@ def check_join(
     return join
 
 
+def match_key(values: pd.Series) -> pd.Series:
+    """Canonical join key, so a re-inferred dtype cannot break the merge."""
+    return values.astype(str)
+
+
 def group_column(spec: DatasetSpec, frame: pd.DataFrame) -> str:
     if "group" in frame.columns:
         return "group"
@@ -63,12 +72,20 @@ def build_frame(spec: DatasetSpec, endpoint: Endpoint) -> pd.DataFrame:
     if spec.labels_file is not None:
         labels = load_table(spec.labels_file)
         meta_key, label_key = check_join(frame, labels, spec)
-        label_keys = cast(pd.Series, labels[label_key])
-        unmatched = int((~label_keys.isin(list(set(meta[meta_key])))).sum())
-        dropped = int((~cast(pd.Series, frame[meta_key]).isin(list(set(label_keys)))).sum())
+        meta_keys = match_key(cast(pd.Series, frame[meta_key]))
+        label_keys = match_key(cast(pd.Series, labels[label_key]))
+        unmatched = int((~label_keys.isin(set(meta_keys))).sum())
+        dropped = int((~meta_keys.isin(set(label_keys))).sum())
         print(f"{spec.name}: dropped {dropped} image rows with no label row")
         print(f"{spec.name}: {unmatched} label rows have no image row")
-        frame = frame.merge(labels, left_on=meta_key, right_on=label_key, how="inner")
+        labels = labels.assign(**{MATCH_COLUMN: label_keys})
+        if label_key == meta_key:  # keep the metadata-side id, not the label copy
+            labels = labels.drop(columns=label_key)
+        frame = (
+            frame.assign(**{MATCH_COLUMN: meta_keys})
+            .merge(labels, on=MATCH_COLUMN, how="inner")
+            .drop(columns=MATCH_COLUMN)
+        )
 
     encoded = endpoint.encode(frame)
     missing = [col for col in endpoint.target_columns if col not in encoded.columns]
