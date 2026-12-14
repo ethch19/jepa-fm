@@ -1,6 +1,7 @@
 var_eps: 1.0e-8 # drop features with variance <= var_eps (train rows)
 cv_folds: 5 # stratified group k-fold over pooled dev rows; 1 = the persisted train/val split
 max_survival_days: 1095
+survival_max_features: 256 # survival designs are capped to the widest-variance columns (cox is O(d^3) per Newton step)
 fold_seed: 123
 only: [] # specify to run specific combinations, e.g. ["pearson:ridge", "none:logreg"]. leave empty for all.
 max_features: 25

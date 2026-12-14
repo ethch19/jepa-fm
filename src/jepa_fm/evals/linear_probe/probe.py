@@ -33,6 +33,7 @@ class ProbeConfig:
     cv_folds: int = 5
     var_eps: float = 1.0e-8
     max_survival_days: int = 1095
+    survival_max_features: int = 256
     fold_seed: int = 123
     only: list[str] = field(default_factory=list)
     max_features: int = 32
@@ -109,6 +110,7 @@ def run_probe_task(
                     model = _fit_model(
                         model_name, model_params, selector,
                         dev_x[train][:, keep], subset(dev_target, train), cfg,
+                        f"[{task.name}] {selector_name}:{model_name} fold {fold}",
                     )
                 except _CV_ERRORS as exc:
                     print(
@@ -271,7 +273,10 @@ def _fit(
     cfg: ProbeConfig,
 ) -> tuple[Selector, ProbeModel, np.ndarray]:
     selector, keep = _fit_selector(selector_name, selector_params, x, target, cfg)
-    model = _fit_model(model_name, model_params, selector, x[:, keep], target, cfg)
+    model = _fit_model(
+        model_name, model_params, selector, x[:, keep], target, cfg,
+        f"{selector_name}:{model_name} pooled",
+    )
     return selector, model, keep
 
 
@@ -318,10 +323,23 @@ def _fit_model(
     x: np.ndarray,
     target: Target,
     cfg: ProbeConfig,
+    label: str,
 ) -> ProbeModel:
     model = make_model(model_name, model_params, cfg.fold_seed)
-    model.fit(selector.transform(x), target)
+    design = selector.transform(x)
+    # cox is O(d^3) per Newton step, so a 2816-wide design costs minutes instead of seconds
+    if target.kind is EndpointKind.SURVIVAL and design.shape[1] > cfg.survival_max_features:
+        columns = _variance_cap(design, cfg.survival_max_features)
+        print(f"{label}: capped {design.shape[1]} -> {columns.size} columns")
+        design = design[:, columns]
+    model.fit(design, target)
     return model
+
+
+def _variance_cap(design: np.ndarray, limit: int) -> np.ndarray:
+    """Indices of the `limit` widest-variance columns, ties going to the lower index"""
+    variance = np.nan_to_num(design.var(axis=0), nan=-np.inf)
+    return np.sort(np.argsort(-variance, kind="stable")[:limit])
 
 
 def _mask(selector: Selector, keep: np.ndarray, n_input: int, width: int) -> np.ndarray:
