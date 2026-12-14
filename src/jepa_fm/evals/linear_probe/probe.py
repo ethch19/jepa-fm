@@ -93,13 +93,20 @@ def run_probe_task(
     rows: list[dict[str, object]] = []
     masks: dict[tuple[str, str, int], np.ndarray] = {}
     oof = np.full(dev_target.n_rows, np.nan, dtype=np.float64)
-    for selector_name, selector_params in selectors.items():
+    # selectors are deterministic given fold_seed, so fit each one once per fold and let
+    # every model reuse the shared transform
+    fold_fits = _fold_selectors(selectors, dev_x, dev_target, folds, cfg)
+    for selector_name in selectors:
         for model_name, model_params in models.items():
             for fold, (train, val) in enumerate(folds):
+                reused = fold_fits[(selector_name, fold)]
                 try:
-                    selector, model, keep = _fit(
-                        selector_name, selector_params, model_name, model_params,
-                        dev_x[train], subset(dev_target, train), cfg,
+                    if isinstance(reused, Exception):
+                        raise reused
+                    selector, keep = reused
+                    model = _fit_model(
+                        model_name, model_params, selector,
+                        dev_x[train][:, keep], subset(dev_target, train), cfg,
                     )
                 except _CV_ERRORS as exc:
                     print(f"[{task.name}] skipped {selector_name}:{model_name} fold {fold}: {exc}")
@@ -213,15 +220,58 @@ def _fit(
     target: Target,
     cfg: ProbeConfig,
 ) -> tuple[Selector, ProbeModel, np.ndarray]:
+    selector, keep = _fit_selector(selector_name, selector_params, x, target, cfg)
+    model = _fit_model(model_name, model_params, selector, x[:, keep], target, cfg)
+    return selector, model, keep
+
+
+def _fold_selectors(
+    selectors: Mapping[str, Mapping[str, object]],
+    x: np.ndarray,
+    target: Target,
+    folds: Sequence[tuple[np.ndarray, np.ndarray]],
+    cfg: ProbeConfig,
+) -> dict[tuple[str, int], tuple[Selector, np.ndarray] | Exception]:
+    """Fit each selector once per fold, keeping failures for the models that reuse it"""
+    fits: dict[tuple[str, int], tuple[Selector, np.ndarray] | Exception] = {}
+    for fold, (train, _) in enumerate(folds):
+        for name, params in selectors.items():
+            try:
+                fits[(name, fold)] = _fit_selector(
+                    name, params, x[train], subset(target, train), cfg
+                )
+            except _CV_ERRORS as exc:
+                fits[(name, fold)] = exc
+    return fits
+
+
+def _fit_selector(
+    selector_name: str,
+    selector_params: Mapping[str, object],
+    x: np.ndarray,
+    target: Target,
+    cfg: ProbeConfig,
+) -> tuple[Selector, np.ndarray]:
     keep = _keep(x, cfg.var_eps)
     if not keep.any():
         raise ValueError("every column is constant on the fitting rows")
     columns = x[:, keep]
     selector = make_selector(selector_name, selector_params, cfg.fold_seed, cfg.max_features)
     selector.fit(columns, target)
+    return selector, keep
+
+
+def _fit_model(
+    model_name: str,
+    model_params: Mapping[str, object],
+    selector: Selector,
+    x: np.ndarray,
+    target: Target,
+    cfg: ProbeConfig,
+) -> ProbeModel:
     model = make_model(model_name, model_params, cfg.fold_seed)
-    model.fit(selector.transform(columns), target)
-    return selector, model, keep
+    model.fit(selector.transform(x), target)
+    return model
 
 
 def _mask(selector: Selector, keep: np.ndarray, n_input: int, width: int) -> np.ndarray:
