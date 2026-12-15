@@ -146,7 +146,7 @@ def run_probe_task(
                         "selector": selector_name,
                         "model": model_name,
                         "selected": False,
-                        "n_features": int(keep.sum()),
+                        **_reported_width(model, keep),
                         **metrics,
                     }
                 )
@@ -173,7 +173,7 @@ def run_probe_task(
     except _CV_ERRORS as exc:
         raise ValueError(
             f"{task.name}: the selected variant {selector_name}:{model_name} "
-            f"does not fit the pooled training rows: {exc}"
+            f"does not fit the pooled training rows: {_reason(exc)}"
         ) from exc
 
     scored: Scored = score_stage(
@@ -184,7 +184,7 @@ def run_probe_task(
         model=model_name,
         selector=selector_name,
         selected=True,
-        extra={"n_features": int(keep.sum())},
+        extra=_reported_width(model, keep),
     )
     external = {name: pred for name, pred in scored.predictions.items() if name != "pooled"}
     if not external:
@@ -336,9 +336,22 @@ def _fit_model(
     return model
 
 
+def _reported_width(model: ProbeModel, keep: np.ndarray) -> dict[str, int]:
+    """`n_features` is the width the model consumed; a reduced design keeps its input width"""
+    consumed = getattr(model, "n_features_", None)
+    if consumed is None:
+        return {"n_features": int(keep.sum())}
+    return {"n_features": int(consumed), "n_features_input": int(keep.sum())}
+
+
 def _variance_cap(design: np.ndarray, limit: int) -> np.ndarray:
     """Indices of the `limit` widest-variance columns, ties going to the lower index"""
-    variance = np.nan_to_num(design.var(axis=0), nan=-np.inf)
+    if limit < 1:
+        raise ValueError(f"variance cap needs limit >= 1, got {limit}")
+    # nanvar, so one missing value does not rank a column last; an overflow must not rank first
+    variance = np.nan_to_num(
+        np.nanvar(design, axis=0), nan=-np.inf, posinf=np.inf, neginf=-np.inf
+    )
     return np.sort(np.argsort(-variance, kind="stable")[:limit])
 
 

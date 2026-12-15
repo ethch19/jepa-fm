@@ -7,6 +7,7 @@ import pandas as pd
 from jepa_fm.evals.extract import FeatureExtractor, build_extractor
 from jepa_fm.evals.report import log_or_warn
 from jepa_fm.evals.runner import (
+    checkpoint_run,
     evaluate,
     load_evals_tasks,
     log_checkpoint,
@@ -31,11 +32,14 @@ def run_after_training(
     summaries = []
     for ckpt in chosen:
         ckpt = Path(ckpt).expanduser()
-        result = evaluate(ckpt, tasks, evals, extractor_factory)
-        print(f"ckpt={ckpt.name}: {len(result.summary)} row(s)")
-        log_or_warn(
-            ckpt.stem,
-            lambda: log_checkpoint(evals.mlflow_experiment, ckpt, result, nested),
-        )
+        with checkpoint_run(
+            evals.mlflow_experiment, ckpt, [task.name for task in tasks], nested=nested
+        ):
+            result = evaluate(ckpt, tasks, evals, extractor_factory)
+            print(f"ckpt={ckpt.name}: {len(result.summary)} row(s)")
+            log_or_warn(
+                ckpt.stem,
+                lambda: log_checkpoint(evals.mlflow_experiment, ckpt, result, nested),
+            )
         summaries.append(result.summary.assign(ckpt=str(ckpt)))
     return pd.concat(summaries, ignore_index=True)

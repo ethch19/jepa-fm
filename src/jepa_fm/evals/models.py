@@ -322,6 +322,7 @@ class _Cox(_SurvivalModel):
             )
         self._design = _design_columns(x, str(self.kind))
         design = _apply_design(x, *self._design)
+        self.n_features_ = design.shape[1]
         self._estimator = self._build(design, target).fit(design, labels)
         return self
 
@@ -339,12 +340,16 @@ class _Cox(_SurvivalModel):
         scores: list[float] = []
         for alpha in grid:
             fold_scores = []
-            for train, val in splits:
+            for fold, (train, val) in enumerate(splits):
                 try:
                     model = CoxPHSurvivalAnalysis(alpha=alpha, n_iter=100, ties="efron").fit(
                         x[train], structured_survival(subset(target, train))
                     )
-                except _FIT_ERRORS:  # an inner fold too degenerate to fit drops out
+                except _FIT_ERRORS as exc:  # an inner fold too degenerate to fit drops out
+                    print(
+                        f"[{self.kind}] alpha selection dropped inner fold {fold}: "
+                        f"{' '.join(str(exc).split())}"
+                    )
                     continue
                 if event[val].any():
                     risk = model.predict(x[val])
@@ -370,6 +375,7 @@ class _Cox(_SurvivalModel):
             ties="efron",
         )
 
+    n_features_: int  # the design width the estimator actually consumed
     _design: tuple[np.ndarray, np.ndarray, np.ndarray]
     _estimator: CoxPHSurvivalAnalysis | CoxnetSurvivalAnalysis
 

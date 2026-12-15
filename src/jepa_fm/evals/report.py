@@ -243,12 +243,25 @@ def log_results(frame: pd.DataFrame, artifact_dir: Path | None = None) -> None:
         mlflow.log_artifacts(str(artifact_dir), artifact_path="eval")
 
 
-def log_endpoint(
-    experiment: str, run_name: str, frame: pd.DataFrame, artifact_dir: Path
-) -> None:
-    """One run per finished endpoint, so a crash keeps what the earlier ones logged"""
-    with eval_run(experiment, run_name, nested=mlflow.active_run() is not None):
-        log_results(frame, artifact_dir)
+def log_endpoint(task: str, frame: pd.DataFrame, out_dir: Path) -> None:
+    """Log a finished endpoint into the active checkpoint run, so a crash keeps it"""
+    if mlflow.active_run() is None:
+        raise RuntimeError("log_endpoint needs an active checkpoint run")
+    mlflow.log_metrics(_selected_metrics(frame))
+    _log_task_artifacts(task, out_dir)
+
+
+def _log_task_artifacts(task: str, out_dir: Path) -> None:
+    root = Path(out_dir)
+    prefixes = (f"grid_{task}_", f"km_{task}_", f"{task}_", f"{task}.")
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or not path.name.startswith(prefixes):
+            continue
+        relative = path.relative_to(root)
+        artifact_path = f"eval/{task}"
+        if relative.parent != Path("."):
+            artifact_path += f"/{relative.parent.as_posix()}"
+        mlflow.log_artifact(str(path), artifact_path=artifact_path)
 
 
 def log_or_warn(task: str, log: Callable[[], None]) -> None:
@@ -259,16 +272,21 @@ def log_or_warn(task: str, log: Callable[[], None]) -> None:
         print(f"mlflow logging failed for {task}: {err}; local results kept")
 
 
+BOOKKEEPING = frozenset({"fold", "n_features", "n_features_input", "n_neg", "n_pos", "n_rows"})
+
+
 def _selected_metrics(frame: pd.DataFrame) -> dict[str, float]:
     if "selected" not in frame.columns:
         return {}
     metrics: dict[str, float] = {}
     for _, row in frame[frame["selected"] == True].iterrows():  # noqa: E712
         for column, value in row.items():
+            if column in BOOKKEEPING:
+                continue
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
                 continue
             if math.isfinite(float(value)):
-                metrics[f"{row['task']}_{row['dataset']}_{column}"] = float(value)
+                metrics[f"{row['task']}.{row['dataset']}.{column}"] = float(value)
     return metrics
 
 

@@ -1,4 +1,5 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import os
@@ -209,9 +210,7 @@ def run_stages(
             rows = frame.assign(ckpt=str(expected["ckpt"]))
             log_or_warn(
                 task.name,
-                lambda: log_endpoint(
-                    cfg.mlflow_experiment, _endpoint_run(ckpt, task.name), rows, out_dir
-                ),
+                lambda: log_endpoint(task.name, rows, out_dir),
             )
             probe_frames.append(rows)
             winners.append(winner)
@@ -314,10 +313,67 @@ def epoch_of(ckpt: Path) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _endpoint_run(ckpt: Path, task: str) -> str:
-    """<run>/<epoch>/<task>: the name of one endpoint's own run"""
+@contextmanager
+def checkpoint_run(
+    experiment: str, ckpt: Path, tasks: Sequence[str], nested: bool = False
+) -> Generator[None]:
+    """One run per checkpoint, with each finished endpoint logged into it"""
     epoch = epoch_of(ckpt)
-    return f"{ckpt.parent.name}/{epoch if epoch is not None else 'unknown'}/{task}"
+    run_cm = eval_run(
+        experiment,
+        f"linear_probe/{_run_label(ckpt)}/{ckpt.stem}",
+        nested=nested or mlflow.active_run() is not None,
+    )
+    try:
+        run_cm.__enter__()
+    except Exception as err:  # noqa: BLE001 - a tracking outage keeps the local results
+        print(f"mlflow logging failed for {ckpt.stem}: {err}; local results kept")
+        yield
+        return
+    try:
+        try:
+            mlflow.set_tags(
+                {
+                    "ckpt": str(ckpt.expanduser().resolve()),
+                    "eval_type": "linear_probe",
+                }
+                | ({} if epoch is None else {"epoch": str(epoch)})
+            )
+            mlflow.log_param("tasks", ",".join(tasks))
+        except Exception as err:  # noqa: BLE001 - a tracking outage keeps the local results
+            print(f"mlflow logging failed for {ckpt.stem}: {err}; local results kept")
+        yield
+    except BaseException as err:
+        try:
+            run_cm.__exit__(type(err), err, err.__traceback__)
+        except Exception:  # noqa: BLE001 - keep the evaluation error
+            pass
+        raise
+    else:
+        try:
+            run_cm.__exit__(None, None, None)
+        except Exception as err:  # noqa: BLE001 - a tracking outage keeps the local results
+            print(f"mlflow logging failed for {ckpt.stem}: {err}; local results kept")
+
+
+def _run_label(ckpt: Path) -> str:
+    """<name>_<date> of the training run directory, without time and uuid"""
+    parts = ckpt.parent.name.split("_")
+    if len(parts) >= 3 and re.fullmatch(r"\d{8}-\d{6}", parts[-2]):
+        return f"{'_'.join(parts[:-2])}_{parts[-2].split('-')[0]}"
+    return ckpt.parent.name
+
+
+def _without_nan(records: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Drop the keys whose value is NaN, i.e. the other endpoints' columns"""
+    return [
+        {
+            key: value
+            for key, value in record.items()
+            if not (isinstance(value, (float, np.floating)) and np.isnan(value))
+        }
+        for record in records
+    ]
 
 
 def log_summary(
@@ -326,19 +382,32 @@ def log_summary(
 ) -> None:
     """The extraction stage's own record, into the run the caller opened."""
     epoch = epoch_of(ckpt)
-    mlflow.set_tags({"ckpt": str(ckpt)} | ({} if epoch is None else {"epoch": str(epoch)}))
+    mlflow.set_tags(
+        {"ckpt": str(ckpt.expanduser().resolve())}
+        | ({} if epoch is None else {"epoch": str(epoch)})
+    )
     mlflow.log_param("n_datasets", len(summary))
-    mlflow.log_dict({"datasets": summary.to_dict("records")}, "datasets.json")
+    records = _without_nan(summary.to_dict("records"))
+    mlflow.log_dict({"datasets": records}, "datasets.json")
 
 
 def log_checkpoint(
     experiment: str, ckpt: Path, result: Evaluation, nested: bool = False
 ) -> None:
-    """The aggregate for one checkpoint, into the run the caller opened."""
-    with eval_run(experiment, f"eval-{ckpt.stem}", nested=nested):
-        log_summary(ckpt, result.summary)
-        if not result.probe.empty:
-            log_results(result.probe, result.out_dir)
+    """Fold the checkpoint summary into its active run, opening one if needed."""
+    if mlflow.active_run() is not None:
+        _log_checkpoint(ckpt, result)
+        return
+    frames = [frame for frame in (result.probe, result.summary) if "task" in frame]
+    tasks = list(dict.fromkeys(str(task) for frame in frames for task in frame["task"]))
+    with checkpoint_run(experiment, ckpt, tasks, nested=nested):
+        _log_checkpoint(ckpt, result)
+
+
+def _log_checkpoint(ckpt: Path, result: Evaluation) -> None:
+    log_summary(ckpt, result.summary)
+    if not result.probe.empty:
+        log_results(result.probe)
 
 
 def load_evals_tasks(evals: EvalsConfig) -> list[TaskSpec]:
@@ -399,13 +468,16 @@ def main(cfg: DictConfig) -> None:
         )
 
     for chosen in select_checkpoints(saved, evals.checkpoints):
-        result = evaluate(chosen, tasks, evals)
-        print(f"ckpt={chosen.name}")
-        print(result.summary.to_string(index=False))
-        log_or_warn(
-            chosen.stem,
-            lambda: log_checkpoint(evals.mlflow_experiment, chosen, result),
-        )
+        with checkpoint_run(
+            evals.mlflow_experiment, chosen, [task.name for task in tasks]
+        ):
+            result = evaluate(chosen, tasks, evals)
+            print(f"ckpt={chosen.name}")
+            print(result.summary.to_string(index=False))
+            log_or_warn(
+                chosen.stem,
+                lambda: log_checkpoint(evals.mlflow_experiment, chosen, result),
+            )
 
 
 if __name__ == "__main__":
