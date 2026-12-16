@@ -11,6 +11,7 @@ from omegaconf import DictConfig
 from jepa_fm.evals.cohorts import load_cohorts
 from jepa_fm.evals.linear_probe.probe import ProbeConfig, probe_config, run_probe_task
 from jepa_fm.evals.tasks import TaskSpec
+from jepa_fm.evals.tuning import write_search_meta
 
 REPO = Path(__file__).parents[4]
 
@@ -35,8 +36,11 @@ def _probe_and_report(
             raise ValueError(
                 f"no cached features for {task.name}; run jepa-eval first"
             ) from exc
+        result = run_probe_task(task, cohorts, probe, models_dir=models_dir)
+        if result.search is not None:
+            write_search_meta(split_dir, task.name, result.search, result.search["split"])
         frame, winner = report_task(
-            run_probe_task(task, cohorts, probe, models_dir=models_dir),
+            result,
             task.name,
             out_dir,
             probe.max_survival_days,
