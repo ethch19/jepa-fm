@@ -28,12 +28,14 @@ from jepa_fm.evals.extract import (
 from jepa_fm.evals.finetune.run import FinetuneEvalConfig, finetune_config, run_finetune_task
 from jepa_fm.evals.ingest import build_frame, labelled_rows
 from jepa_fm.evals.linear_probe import ProbeConfig, probe_config, run_probe_task
+from jepa_fm.evals.tuning import write_search_meta
 from jepa_fm.evals.report import (
     checkpoint_dir,
     eval_run,
     log_endpoint,
     log_or_warn,
     log_results,
+    local_models_dir,
     report_task,
     splits_dir,
     write_results,
@@ -201,11 +203,19 @@ def run_stages(
             names = summary.loc[summary["task"] == task.name, "dataset"].tolist()
             task_cohorts = cohorts[cursor : cursor + len(names)]
             cursor += len(names)
+            result = run_probe_task(
+                task, task_cohorts, probe_cfg,
+                models_dir=local_models_dir(cfg.cache_dir),
+            )
+            search = getattr(result, "search", None)
+            if search is not None:
+                write_search_meta(cfg.split_dir, task.name, search, search["split"])
             frame, winner = report_task(
-                run_probe_task(task, task_cohorts, probe_cfg),
+                result,
                 task.name,
                 out_dir,
                 probe_cfg.max_survival_days,
+                km_split=probe_cfg.km_split,
             )
             rows = frame.assign(ckpt=str(expected["ckpt"]))
             log_or_warn(

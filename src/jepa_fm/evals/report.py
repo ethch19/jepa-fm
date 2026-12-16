@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.patches import Rectangle
 
-from jepa_fm.evals.km import at_risk, hazard_ratio, km_curve, plot_km, risk_groups
+from jepa_fm.evals.km import at_risk, censor_at, hazard_ratio, km_curve, plot_km, risk_groups
 from jepa_fm.evals.linear_probe import ProbeResult, aggregate
 from jepa_fm.evals.models import SELECTION_METRIC
 from jepa_fm.evals.selectors import lasso_path
@@ -22,10 +22,16 @@ from jepa_fm.runtime.lejepa import mirror_mlflow_env
 
 TOP_FEATURES = 40
 _PATH_SUFFIXES = ("_ci_low", "_ci_high")
+MODEL_EXTENSIONS = frozenset({".joblib", ".pt", ".pkl"})
 
 
 def report_dir(cache_dir: Path) -> Path:
     return Path(cache_dir).parent / "eval"
+
+
+def local_models_dir(cache_dir: Path) -> Path:
+    """Fitted models stay out of the eval report dir so they never reach MLflow."""
+    return Path(cache_dir).parent / "models"
 
 
 def splits_dir(cache_dir: Path) -> Path:
@@ -108,13 +114,17 @@ def select_best(agg: pd.DataFrame) -> pd.DataFrame:
 
 
 def report_task(
-    result: ProbeResult, task: str, out_dir: Path, max_days: int
+    result: ProbeResult,
+    task: str,
+    out_dir: Path,
+    max_days: int,
+    km_split: str = "median",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     agg = aggregate(result.frame)
     for eval_set in eval_sets(result.frame):
         plot_grid(agg, task, eval_set, Path(out_dir) / f"grid_{task}_{eval_set}.png")
     plot_selectors(result, task, out_dir)
-    plot_km_sets(task, {"cv": result.dev, **result.external}, out_dir, max_days)
+    plot_km_sets(task, {"cv": result.dev, **result.external}, out_dir, max_days, km_split=km_split)
     return result.frame, select_best(agg)
 
 
@@ -205,23 +215,23 @@ def plot_km_sets(
     predictions: Mapping[str, tuple[Target, np.ndarray]],
     out_dir: Path,
     max_days: int,
+    km_split: str = "median",
 ) -> list[Path]:
     paths: list[Path] = []
     for eval_set, (target, score) in predictions.items():
         if EndpointKind(target.kind) is not EndpointKind.SURVIVAL:
             return []
         structured = structured_survival(target)
-        groups = risk_groups(score)
-        hazard = hazard_ratio(structured["event"], structured["time"], groups == "high")
+        event, time = censor_at(structured["event"], structured["time"], max_days)
+        groups = risk_groups(score, method=km_split, event=event, time=time)
+        hazard = hazard_ratio(event, time, groups == "high")
         ticks = np.linspace(0.0, float(max_days), 6)[1:]
         curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         counts: dict[str, np.ndarray] = {}
         for name in ("low", "high"):
             mask = groups == name
-            curves[name] = km_curve(
-                structured["event"][mask], structured["time"][mask], max_days
-            )
-            counts[name] = at_risk(structured["time"][mask], ticks)
+            curves[name] = km_curve(event[mask], time[mask], max_days)
+            counts[name] = at_risk(time[mask], ticks)
         paths.append(
             plot_km(
                 curves,
@@ -240,7 +250,15 @@ def log_results(frame: pd.DataFrame, artifact_dir: Path | None = None) -> None:
     mlflow.log_table(frame, artifact_file="eval/probe_results.json")
     mlflow.log_metrics(_selected_metrics(frame))
     if artifact_dir is not None:
-        mlflow.log_artifacts(str(artifact_dir), artifact_path="eval")
+        root = Path(artifact_dir)
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix in MODEL_EXTENSIONS:
+                continue
+            relative = path.relative_to(root)
+            artifact_path = "eval"
+            if relative.parent != Path("."):
+                artifact_path += f"/{relative.parent.as_posix()}"
+            mlflow.log_artifact(str(path), artifact_path=artifact_path)
 
 
 def log_endpoint(task: str, frame: pd.DataFrame, out_dir: Path) -> None:
@@ -256,6 +274,8 @@ def _log_task_artifacts(task: str, out_dir: Path) -> None:
     prefixes = (f"grid_{task}_", f"km_{task}_", f"{task}_", f"{task}.")
     for path in sorted(root.rglob("*")):
         if not path.is_file() or not path.name.startswith(prefixes):
+            continue
+        if path.suffix in MODEL_EXTENSIONS:
             continue
         relative = path.relative_to(root)
         artifact_path = f"eval/{task}"

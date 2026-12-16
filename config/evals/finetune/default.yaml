@@ -6,5 +6,6 @@ weight_decay: 0.05
 early_stopping: 10 # stop after N epochs without val improvement
 max_gradnorm: 1.0
 max_survival_days: 1095
+km_split: median # median or optimal
 batch_size: 8 # >= 64 for Cox
 num_workers: 8

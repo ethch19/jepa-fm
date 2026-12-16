@@ -22,6 +22,7 @@ from jepa_fm.evals.models import SELECTION_METRIC
 from jepa_fm.evals.report import (
     checkpoint_dir,
     eval_sets,
+    local_models_dir,
     plot_km_sets,
     write_results,
 )
@@ -39,10 +40,11 @@ class FinetuneEvalConfig:
     batch_size: int = 8
     num_workers: int = 8
     max_survival_days: int = 1095
+    km_split: str = "median"
     seed: int = 0
     device: str = "cuda"
 
-SERVED_KEYS = frozenset({"batch_size", "num_workers", "max_survival_days"})
+SERVED_KEYS = frozenset({"batch_size", "num_workers", "max_survival_days", "km_split"})
 
 
 def finetune_config(
@@ -68,6 +70,7 @@ def finetune_config(
         batch_size=int(settings.get("batch_size", evals.batch_size)),
         num_workers=int(settings.get("num_workers", evals.num_workers)),
         max_survival_days=int(settings.get("max_survival_days", 1095)),
+        km_split=str(settings.get("km_split", "median")),
         device=str(device),
     )
 
@@ -148,6 +151,19 @@ def run_finetune_task(
     history, best = fit(model, train_loader, val_loader, kind, cfg.finetune, device)
     metric = SELECTION_METRIC[kind]
     print(f"{task.name}: best epoch {best['epoch']} {metric}={best['metric']:.3f}")
+    models_dir = local_models_dir(cfg.cache_dir)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "state": best["state"],
+            "epoch": best["epoch"],
+            "metric": best["metric"],
+            "crop_size": list(crop_size),
+            "voxel_format": voxel_format,
+            "task": task.name,
+        },
+        models_dir / f"finetune_{task.name}.pt",
+    )
 
     scored = score_stage(
         task,
@@ -168,7 +184,11 @@ def run_finetune_task(
         _plot_history(history, metric, task.name, eval_set, out_dir)
     if kind is EndpointKind.SURVIVAL:
         plot_km_sets(
-            task.name, scored.predictions, out_dir, cfg.finetune.max_survival_days
+            task.name,
+            scored.predictions,
+            out_dir,
+            cfg.finetune.max_survival_days,
+            km_split=cfg.km_split,
         )
     write_results(scored.rows, out_dir, f"finetune_{task.name}")
     return scored.rows

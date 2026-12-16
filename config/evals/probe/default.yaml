@@ -1,16 +1,17 @@
 var_eps: 1.0e-8 # drop features with variance <= var_eps (train rows)
 cv_folds: 5 # stratified group k-fold over pooled dev rows; 1 = the persisted train/val split
 max_survival_days: 1095
+km_split: median # median or optimal
 survival_max_features: 256 # survival designs are capped to the widest-variance columns (cox is O(d^3) per Newton step)
 fold_seed: 123
 only: [] # specify to run specific combinations, e.g. ["pearson:ridge", "none:logreg"]. leave empty for all.
 max_features: 25
 selectors: # keys each selector reads; any other key is ignored
-  none: {skip_models: [knn, pls, rf, xgb, svm_linear, svm_rbf]} # skip_models
-  pearson: {threshold: 0.95} # threshold
-  spearman: {threshold: 0.95} # threshold
+  # none: {skip_models: [knn, pls, rf, xgb, svm_linear, svm_rbf]} # skip_models
+  # pearson: {threshold: 0.95} # threshold
+  # spearman: {threshold: 0.95} # threshold
   pca: {n_components: 25, skip_models: [knn, pls, rf, xgb, svm_linear, svm_rbf]} # n_components, skip_models
-  rfe: {} # n_features (default max_features), step
+  # rfe: {} # n_features (default max_features), step
 models: # keys each model reads; any other key is ignored
   knn: {n_neighbors: 15} # n_neighbors (weights is fixed to uniform)
   gnb: {}
@@ -26,3 +27,11 @@ models: # keys each model reads; any other key is ignored
 survival_models: # keys each model reads; any other key is ignored
   cox: {alpha: [0.001, 0.01, 0.1, 1.0, 10.0]} # alpha; a list = inner CV (ties=efron, n_iter=100 fixed)
   coxnet: {alpha: 0.01, l1_ratio: 0.5} # alpha, l1_ratio
+
+search:
+  n_trials: 5
+  seed: 123
+  n_candidates: 1000
+  val_fraction: 0.2
+  n_tries: 200
+  smd_tolerance: 0.1

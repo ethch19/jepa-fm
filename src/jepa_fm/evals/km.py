@@ -33,9 +33,62 @@ def _cox_hr(labels: np.ndarray, high: np.ndarray) -> float:
     return float(np.exp(np.asarray(model.coef_)[0]))
 
 
-def risk_groups(score: np.ndarray) -> np.ndarray:
+def censor_at(
+    event: np.ndarray, time: np.ndarray, max_days: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Survival horizon: events at or beyond max_days are censored at the horizon."""
+    times = np.asarray(time, dtype=np.float64).copy()
+    events = np.asarray(event, dtype=bool).copy()
+    late = times >= max_days
+    times[late] = max_days
+    events[late] = False
+    return events, times
+
+
+def best_cutpoint(
+    score: np.ndarray,
+    event: np.ndarray,
+    time: np.ndarray,
+    min_group: float = 0.1,
+) -> float:
+    """Score threshold whose two groups give the lowest log-rank p-value."""
     values = np.asarray(score, dtype=np.float64)
-    return np.where(values > np.median(values), "high", "low")
+    labels = _structured(event, time)
+    unique = np.unique(values)
+    min_size = max(int(min_group * len(values)), 1)
+    best: tuple[float, float] | None = None
+    for cutoff in (unique[:-1] + unique[1:]) / 2.0:
+        high = values > cutoff
+        if high.sum() < min_size or (~high).sum() < min_size:
+            continue
+        try:
+            p_value = float(compare_survival(labels, high)[1])
+        except (ValueError, ArithmeticError):
+            continue
+        if best is None or p_value < best[0]:
+            best = (p_value, float(cutoff))
+    if best is None:
+        raise ValueError("no score cutpoint splits the group above min_group")
+    return best[1]
+
+
+def risk_groups(
+    score: np.ndarray,
+    method: str = "median",
+    event: np.ndarray | None = None,
+    time: np.ndarray | None = None,
+    min_group: float = 0.1,
+) -> np.ndarray:
+    """Split scores into high/low by the median or the lowest log-rank p cut."""
+    values = np.asarray(score, dtype=np.float64)
+    if method == "median":
+        return np.where(values > np.median(values), "high", "low")
+    if method == "optimal":
+        if event is None or time is None:
+            raise ValueError("optimal risk split needs event and time labels")
+        cutoff = best_cutpoint(values, event, time, min_group=min_group)
+        return np.where(values > cutoff, "high", "low")
+    raise ValueError(f"unknown risk split method {method!r}; use median or optimal")
 
 
 def hazard_ratio(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -111,6 +112,22 @@ def _optimizer(
     if not phase_head:
         groups.insert(0, {"params": model.net.parameters(), "lr": backbone_lr})
     return torch.optim.AdamW(groups, weight_decay=weight_decay)
+
+
+def load_finetune_checkpoint(
+    path: str | Path,
+    net: nn.Module,
+    feature_dim: int,
+    target_kind: str,
+    n_classes: int,
+    device: torch.device,
+) -> DownstreamModel:
+    payload = torch.load(path, map_location=device, weights_only=False)
+    model = build_model(net, feature_dim, target_kind, n_classes)
+    model.load_state_dict(payload["state"])
+    model.to(device)
+    model.eval()
+    return model
 
 
 def fit(

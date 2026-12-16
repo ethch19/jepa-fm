@@ -22,9 +22,10 @@ def _probe_and_report(
     ckpt: Path,
     probe: ProbeConfig,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    from jepa_fm.evals.report import report_dir, report_task, write_results
+    from jepa_fm.evals.report import local_models_dir, report_dir, report_task, write_results
 
     out_dir = report_dir(cache_dir)
+    models_dir = local_models_dir(cache_dir)
     frames: list[pd.DataFrame] = []
     winners: list[pd.DataFrame] = []
     for task in tasks:
@@ -35,10 +36,11 @@ def _probe_and_report(
                 f"no cached features for {task.name}; run jepa-eval first"
             ) from exc
         frame, winner = report_task(
-            run_probe_task(task, cohorts, probe),
+            run_probe_task(task, cohorts, probe, models_dir=models_dir),
             task.name,
             out_dir,
             probe.max_survival_days,
+            km_split=probe.km_split,
         )
         frames.append(frame.assign(ckpt=str(ckpt)))
         winners.append(winner)

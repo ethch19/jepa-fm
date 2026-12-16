@@ -287,8 +287,8 @@ def rome_dcb(value: object) -> int:
 
 
 def cap_survival(time_days: float, event: int) -> tuple[float, int]:
-    """3-year horizon: anything beyond the cap is censored, not extrapolated."""
-    if time_days > SURVIVAL_CAP_DAYS:
+    """3-year horizon: anything at or beyond the cap is censored"""
+    if time_days >= SURVIVAL_CAP_DAYS:
         return SURVIVAL_CAP_DAYS, 0
     return float(time_days), int(event)
 

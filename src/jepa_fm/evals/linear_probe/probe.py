@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
@@ -17,11 +18,13 @@ from jepa_fm.evals.models import (
     ModelKind,
     ProbeModel,
     make_model,
+    score_metrics,
 )
 from jepa_fm.evals.selectors import Selector, make_selector
 from jepa_fm.evals.stats import StatsConfig
 from jepa_fm.evals.tasks import DatasetRole, EndpointKind, TaskSpec
 from jepa_fm.evals.targets import Target, subset, target_from_frame
+from jepa_fm.evals import tuning
 from jepa_fm.runtime.config import EvalsConfig
 
 _CV_ERRORS = (ValueError, TypeError, RuntimeError, ImportError, ArithmeticError)
@@ -33,6 +36,7 @@ class ProbeConfig:
     cv_folds: int = 5
     var_eps: float = 1.0e-8
     max_survival_days: int = 1095
+    km_split: str = "median"
     survival_max_features: int = 256
     fold_seed: int = 123
     only: list[str] = field(default_factory=list)
@@ -40,6 +44,7 @@ class ProbeConfig:
     selectors: dict[str, dict[str, Any]] = field(default_factory=dict)
     models: dict[str, dict[str, Any]] = field(default_factory=dict)
     survival_models: dict[str, dict[str, Any]] = field(default_factory=dict)
+    search: dict[str, Any] | None = None
     stats: StatsConfig = field(default_factory=StatsConfig)
 
 
@@ -52,6 +57,7 @@ class ProbeResult:
     dev: tuple[Target, np.ndarray]
     external: dict[str, tuple[Target, np.ndarray]]
     pooled: tuple[np.ndarray, Target]
+    search: dict[str, Any] | None = None
 
 
 def probe_config(evals: EvalsConfig) -> ProbeConfig | None:
@@ -71,7 +77,10 @@ def probe_config(evals: EvalsConfig) -> ProbeConfig | None:
 
 
 def run_probe_task(
-    task: TaskSpec, cohorts: Sequence[Cohort], cfg: ProbeConfig
+    task: TaskSpec,
+    cohorts: Sequence[Cohort],
+    cfg: ProbeConfig,
+    models_dir: Path | None = None,
 ) -> ProbeResult:
     kind = task.endpoint.kind
     grid = model_pairs(cfg, kind)
@@ -92,6 +101,12 @@ def run_probe_task(
     dev_labels = dev_target.label_vector()
     folds = fold_indices(dev_frame, dev_labels, cfg)
     point_stats = StatsConfig(n_boot=0, seed=cfg.stats.seed)
+    search_cfg = tuning.parse_search(cfg.search)
+    if search_cfg.n_trials > 0:
+        return _run_search(
+            task, cohorts, cfg, grid, selectors, dev_x, dev_frame, dev_target,
+            search_cfg, point_stats, models_dir,
+        )
 
     rows: list[dict[str, object]] = []
     masks: dict[tuple[str, str, int], np.ndarray] = {}
@@ -176,6 +191,24 @@ def run_probe_task(
             f"does not fit the pooled training rows: {_reason(exc)}"
         ) from exc
 
+    if models_dir is not None:
+        from jepa_fm.evals.linear_probe.persist import save_probe_model
+
+        save_probe_model(
+            Path(models_dir) / task.name / f"{selector_name}_{model_name}.joblib",
+            selector=selector,
+            model=model,
+            keep=keep,
+            task=task.name,
+            selector_name=selector_name,
+            model_name=model_name,
+            params={
+                "selector": dict(selectors[selector_name]),
+                "model": dict(grid[selector_name][model_name]),
+            },
+            var_eps=cfg.var_eps,
+            design_columns=getattr(model, "design_columns", None),
+        )
     scored: Scored = score_stage(
         task,
         cohorts,
@@ -201,6 +234,290 @@ def run_probe_task(
         external=external,
         pooled=(fit_x[:, _keep(fit_x, cfg.var_eps)], fit_target),
     )
+
+
+def _baseline_params(space: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Deterministic starting point used only to rank candidate splits."""
+    params: dict[str, Any] = {}
+    for key in sorted(space):
+        spec = space[key]
+        if spec["type"] == "categorical":
+            params[key] = spec["choices"][0]
+        elif spec["type"] == "int":
+            params[key] = int(spec["low"])
+        else:
+            params[key] = float(spec["low"])
+    return params
+
+
+def _run_search(
+    task: TaskSpec,
+    cohorts: Sequence[Cohort],
+    cfg: ProbeConfig,
+    grid: Mapping[str, Mapping[str, Mapping[str, object]]],
+    selectors: Mapping[str, Mapping[str, object]],
+    dev_x: np.ndarray,
+    dev_frame: pd.DataFrame,
+    dev_target: Target,
+    search_cfg: tuning.SearchConfig,
+    point_stats: StatsConfig,
+    models_dir: Path | None,
+) -> ProbeResult:
+    from jepa_fm.evals.linear_probe.persist import save_probe_model
+
+    kind = task.endpoint.kind
+    metric = SELECTION_METRIC[kind]
+    balance_columns = sorted(
+        {column for spec in task.datasets for column in spec.balance}
+    )
+    candidates = tuning.candidate_splits(
+        dev_frame,
+        endpoint=task.endpoint,
+        cfg=search_cfg,
+        balance_columns=balance_columns,
+    )
+    variants = list(_pairs(grid))
+    if (
+        search_cfg.max_trials_total is not None
+        and search_cfg.n_trials * len(variants) > search_cfg.max_trials_total
+    ):
+        raise ValueError(
+            f"{task.name}: {search_cfg.n_trials} trials x {len(variants)} variants exceeds "
+            f"max_trials_total {search_cfg.max_trials_total}; narrow `only` or lower n_trials"
+        )
+
+    def split_params(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        sp = {
+            key[len("selector__"):]: value
+            for key, value in params.items()
+            if key.startswith("selector__")
+        }
+        mp = {
+            key[len("model__"):]: value
+            for key, value in params.items()
+            if key.startswith("model__")
+        }
+        return sp, mp
+
+    rows: list[dict[str, object]] = []
+    variant_results: dict[tuple[str, str], dict[str, Any]] = {}
+    for selector_name, models in grid.items():
+        for model_name, model_params in models.items():
+            flat = {f"selector__{k}": v for k, v in selectors[selector_name].items()}
+            flat.update({f"model__{k}": v for k, v in model_params.items()})
+            space, fixed = tuning.parse_space(flat)
+            baseline = {**fixed, **_baseline_params(space)}
+
+            def fit_on_split(
+                split_index: int,
+                params: dict[str, Any],
+                selector_name: str = selector_name,
+                model_name: str = model_name,
+            ) -> float:
+                sp, mp = split_params(params)
+                mask = candidates[split_index].split
+                tr, va = mask == "train", mask == "val"
+                if not tr.any() or not va.any():
+                    raise ValueError("candidate split has an empty side")
+                selector, keep = _fit_selector(
+                    selector_name, sp, dev_x[tr], subset(dev_target, tr), cfg
+                )
+                model = _fit_model(
+                    model_name, mp, selector, dev_x[tr][:, keep],
+                    subset(dev_target, tr), cfg,
+                    f"[{task.name}] search {selector_name}:{model_name}",
+                )
+                score = model.score(selector.transform(dev_x[va][:, keep]))
+                return float(score_metrics(subset(dev_target, va), score)[metric])
+
+            # Pass 1: rank every candidate split with baseline params on the val metric.
+            split_scores: list[float] = []
+            for split_index in range(len(candidates)):
+                try:
+                    split_scores.append(fit_on_split(split_index, baseline))
+                except Exception:  # noqa: BLE001 - a failed split is ranked last
+                    split_scores.append(float("-inf"))
+            finite = np.isfinite(split_scores)
+            if not finite.any():
+                raise ValueError(
+                    f"{task.name}: every candidate split failed for {selector_name}:{model_name}"
+                )
+            ranked_index = int(np.nanargmax(np.asarray(split_scores, dtype=np.float64)))
+
+            # Pass 2: tune hyperparameters only on the chosen split.
+            result = tuning.tune(
+                space=space,
+                fixed=fixed,
+                candidates=candidates,
+                fit_on_split=fit_on_split,
+                n_trials=search_cfg.n_trials,
+                seed=search_cfg.seed,
+                metric=search_cfg.metric or metric,
+                split_indices=[ranked_index],
+            )
+            result["split_scores"] = split_scores
+            result["ranked_split_index"] = ranked_index
+            variant_results[(selector_name, model_name)] = result
+            best_sp, best_mp = split_params(
+                {**fixed, **result["best_params"]}
+            )
+            best_mask = candidates[result["best_split_index"]].split
+            tr, va = best_mask == "train", best_mask == "val"
+            selector, keep = _fit_selector(
+                selector_name, best_sp, dev_x[tr], subset(dev_target, tr), cfg
+            )
+            model = _fit_model(
+                model_name, best_mp, selector, dev_x[tr][:, keep],
+                subset(dev_target, tr), cfg,
+                f"[{task.name}] search {selector_name}:{model_name} best",
+            )
+            val_cohort = Cohort(
+                f"{selector_name}:{model_name}",
+                DatasetRole.POOLED,
+                dev_frame.loc[va].reset_index(drop=True),
+                dev_x[va][:, keep],
+            )
+            metrics, _ = score_cohort(
+                task,
+                val_cohort,
+                lambda c, model=model, selector=selector: model.score(
+                    selector.transform(c.features)
+                ),
+                point_stats,
+            )
+            rows.append(
+                {
+                    "task": task.name,
+                    "stage": "search",
+                    "dataset": "pooled",
+                    "fold": 0,
+                    "selector": selector_name,
+                    "model": model_name,
+                    "selected": False,
+                    "split_index": result["best_split_index"],
+                    **_reported_width(model, keep),
+                    **metrics,
+                }
+            )
+
+    cv = pd.DataFrame(rows)
+    if cv.empty or not np.isfinite(cv[metric]).any():
+        raise ValueError(f"{task.name}: no {kind.value} search variant produced a metric")
+    winner_index = int(np.nanargmax(cv[metric].to_numpy(dtype=np.float64)))
+    selector_name, model_name = variants[winner_index]
+    selected = (str(selector_name), str(model_name))
+    winner = variant_results[selected]
+    best_sp, best_mp = split_params(
+        {
+            **{f"selector__{k}": v for k, v in selectors[selector_name].items()},
+            **{f"model__{k}": v for k, v in grid[selector_name][model_name].items()},
+            **winner["best_params"],
+        }
+    )
+    chosen_split = candidates[winner["best_split_index"]].split
+    updated = _apply_split(cohorts, chosen_split)
+    fit_x, fit_frame = pooled(updated, "train")
+    fit_target = target_from_frame(fit_frame, task.endpoint)
+    selector, model, keep = _fit(
+        selector_name, best_sp, model_name, best_mp, fit_x, fit_target, cfg
+    )
+    cv.loc[winner_index, "selected"] = True
+    print(
+        f"[{task.name}] selected {selector_name}:{model_name} "
+        f"(search {metric} {winner['best_value']:.3f}, split {winner['best_split_index']})"
+    )
+    if models_dir is not None:
+        save_probe_model(
+            Path(models_dir) / task.name / f"{selector_name}_{model_name}.joblib",
+            selector=selector,
+            model=model,
+            keep=keep,
+            task=task.name,
+            selector_name=selector_name,
+            model_name=model_name,
+            params={
+                "selector": best_sp,
+                "model": best_mp,
+                "split_index": winner["best_split_index"],
+            },
+            var_eps=cfg.var_eps,
+            design_columns=getattr(model, "design_columns", None),
+            split={
+                "index": winner["best_split_index"],
+                "n_train": int((chosen_split == "train").sum()),
+                "n_val": int((chosen_split == "val").sum()),
+            },
+        )
+    scored: Scored = score_stage(
+        task,
+        updated,
+        lambda c: model.score(selector.transform(c.features[:, keep])),
+        cfg.stats,
+        model=model_name,
+        selector=selector_name,
+        selected=True,
+        extra=_reported_width(model, keep),
+    )
+    external = {name: pred for name, pred in scored.predictions.items() if name != "pooled"}
+    va_mask = chosen_split == "val"
+    val_target = subset(dev_target, va_mask)
+    val_score = model.score(selector.transform(dev_x[va_mask][:, keep]))
+    winning_mask = _mask(selector, keep, dev_x.shape[1], val_score.shape[1] if val_score.ndim > 1 else 1)
+    masks = pd.DataFrame(
+        [winning_mask],
+        index=pd.MultiIndex.from_tuples([(selector_name, model_name, 0)], names=["selector", "model", "fold"]),
+        columns=[f"f{i}" for i in range(winning_mask.size)],
+    )
+    split_frame = dev_frame[["dataset", "node_id"]].copy()
+    split_frame["split"] = chosen_split
+    external_rows = cast(pd.DataFrame, scored.rows[scored.rows.stage == "external"])
+    search_meta = {
+        "task": task.name,
+        "metric": metric,
+        "n_trials": winner["n_trials"],
+        "seed": winner["seed"],
+        "chosen_variant": list(selected),
+        "chosen_index": winner["best_split_index"],
+        "best_params": winner["best_params"],
+        "n_candidates": len(candidates),
+        "variants": {
+            f"{s}:{m}": {
+                "value": float(v["best_value"]),
+                "split_index": int(v["best_split_index"]),
+                "ranked_split_index": int(v["ranked_split_index"]),
+                "best_params": v["best_params"],
+                "split_scores": v["split_scores"],
+            }
+            for (s, m), v in variant_results.items()
+        },
+        "trials_frame": winner["trials"],
+        "split": split_frame,
+    }
+    return ProbeResult(
+        frame=pd.concat([cv, external_rows], ignore_index=True),
+        masks=masks,
+        fitted=_fitted_selectors(selectors, fit_x, fit_target, cfg),
+        selected=selected,
+        dev=(val_target, val_score),
+        external=external,
+        pooled=(fit_x[:, _keep(fit_x, cfg.var_eps)], fit_target),
+        search=search_meta,
+    )
+
+
+def _apply_split(cohorts: Sequence[Cohort], split: np.ndarray) -> list[Cohort]:
+    updated: list[Cohort] = []
+    cursor = 0
+    for cohort in cohorts:
+        if cohort.role is not DatasetRole.POOLED:
+            updated.append(cohort)
+            continue
+        n_rows = len(cohort.frame)
+        frame = cohort.frame.copy()
+        frame["split"] = split[cursor : cursor + n_rows]
+        cursor += n_rows
+        updated.append(Cohort(cohort.name, cohort.role, frame, cohort.features))
+    return updated
 
 
 def skipped_models(selector_name: str, params: Mapping[str, object]) -> frozenset[str]:
@@ -332,6 +649,7 @@ def _fit_model(
         columns = _variance_cap(design, cfg.survival_max_features)
         print(f"{label}: capped {design.shape[1]} -> {columns.size} columns")
         design = design[:, columns]
+        model.design_columns = columns  # persisted so reload reproduces the trained design
     model.fit(design, target)
     return model
 
