@@ -94,8 +94,8 @@ class PretrainDataset(Dataset):
             if self.voxel_format is VoxelFormat.STANDARD:
                 centroid = centroid[::-1]  # reorder from (x, y, z) to (z, y, x)
             slice_ = img[int(round(centroid[0]))]  # centroid's slice
-            return centroid_crop(slice_, centroid[1:], self.crop_size)[None]
-        return centroid_crop(img, centroid, self.crop_size)
+            return centroid_crop(slice_, centroid[1:], self.crop_size)[None] # 1, D, H, W
+        return centroid_crop(img, centroid, self.crop_size)[None] # 1, D, H, W
 
     def __getitem__(self, idx: int):
         """Returns (V, *crop_size) of the same tumour crop, then its row-aligned features"""

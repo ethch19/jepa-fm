@@ -84,7 +84,7 @@ class EvaluationDataset(Dataset):
             if self.voxel_format is VoxelFormat.STANDARD:
                 centroid = centroid[::-1]  # reorder from (x, y, z) to (z, y, x)
             slice_ = img[int(round(centroid[0]))]  # centroid's slice
-            patch = centroid_crop(slice_, centroid[1:], self.crop_size)
+            patch = centroid_crop(slice_, centroid[1:], self.crop_size)[None]
         else:
-            patch = centroid_crop(img, centroid, self.crop_size)
-        return torch.stack([self.transform(patch)]), row.uuid
+            patch = centroid_crop(img, centroid, self.crop_size)[None]
+        return self.transform(patch), row.uuid # returns (1, D, H, W)
